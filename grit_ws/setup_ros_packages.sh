@@ -21,7 +21,7 @@ RESET_BNO055=0
 
 # ROS 2 の環境 (colcon/ros2 コマンド)
 set +u
-source /opt/ros/humble/setup.bash
+source /opt/ros/jazzy/setup.bash
 set -u
 
 # bno055 が使う Python ライブラリ (package.xml の依存)

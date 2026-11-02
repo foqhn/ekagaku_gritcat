@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ROS 2の環境設定を読み込む
-source /opt/ros/humble/setup.bash
+source /opt/ros/jazzy/setup.bash
 if [ -f "/home/gritcat/ekagaku_gritcat/grit_ws/install/setup.bash" ]; then
     source /home/gritcat/ekagaku_gritcat/grit_ws/install/setup.bash
 fi

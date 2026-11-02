@@ -4,8 +4,8 @@ curl -L -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-a
 sudo dpkg -i /tmp/ros2-apt-source.deb
 sudo apt update
 sudo apt upgrade
-sudo apt install ros-humble-ros-base
+sudo apt install ros-jazzy-ros-base
 sudo apt install ros-dev-tools
 sudo apt install python3-rosdep python3-rosinstall-generator python3-vcstool build-essential
-echo "source /opt/ros/humble/setup.bash" >> ~/.bashrc
+echo "source /opt/ros/jazzy/setup.bash" >> ~/.bashrc
 echo "source ~/ekagaku_gritcat/grit_ws/install/setup.bash" >> ~/.bashrc
