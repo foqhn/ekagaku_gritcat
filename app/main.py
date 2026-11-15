@@ -160,7 +160,7 @@ def run_power_command(action):
         print(f"Power command error ({action}): {e}")
     return False
 
-SENSOR_DISPLAY_NAMES = {"cam": "カメラ", "imu": "IMU", "gps": "GPS"}
+SENSOR_DISPLAY_NAMES = {"cam": "カメラ", "imu": "IMU", "gps": "GPS", "motor": "ROS モーター操作"}
 # センサーノード (ros2 run/launch) の出力の保存先。起動のたびに上書き
 SENSOR_LOG_DIR = "/tmp/gritcat-sensors"
 SENSOR_STARTUP_CHECK_SEC = 3.0  # 起動後この秒数たっても動いていれば「起動成功」とみなす
@@ -1295,6 +1295,8 @@ class RosSubscriberNode(Node):
         self.bme280 = None
         
         # モーターコントローラ (GritMotor / lgpio)
+        # 前回のモーターノードが残っているとピンを確保できないので、先に止めておく
+        force_kill_os_process("gritcat_motor")
         try:
             self.h = lgpio.gpiochip_open(0)
             #self.relay_pin = 17 # モーター電源リレー用
@@ -1340,10 +1342,13 @@ class RosSubscriberNode(Node):
             self.get_logger().error(f'MCP23017 Init Error: {e}')
             self.mcp = None
 
-        # --- 外部プロセス管理（カメラ、IMU、GPSのROSノード） ---
-        self.proc_cam = None 
+        # --- 外部プロセス管理（カメラ、IMU、GPS、モーターのROSノード） ---
+        self.proc_cam = None
         self.proc_imu = None
         self.proc_gps = None
+        # モーターノード (gritcat_motor) が動いている間は、モーターの GPIO をノードに渡している
+        self.proc_motor = None
+        self._motor_node_exit_handled = False
         # センサープロセスの起動/停止は数秒かかるため、ROSスレッドを止めないよう専用スレッドで直列実行する
         self.sensor_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensor_ctl")
         atexit.register(self.cleanup) # プログラム終了時のクリーンアップ登録
@@ -1471,6 +1476,27 @@ class RosSubscriberNode(Node):
                 self.get_logger().error(f"Error processing command {command_data}: {e}")
 
         self._check_deadman()
+        self._check_motor_node()
+
+    def _check_motor_node(self):
+        """モーターノードが自分で終了した (落ちた) ら、すぐ STBY を切り、GPIO を取り戻す"""
+        proc = self.proc_motor
+        if not proc or proc.poll() is None or self._motor_node_exit_handled:
+            return
+        self._motor_node_exit_handled = True
+        self._set_motor_standby(False)
+        self.get_logger().error(f"Motor node exited unexpectedly (code {proc.returncode}).")
+        self.sensor_executor.submit(self._on_motor_node_exit, proc)
+
+    def _on_motor_node_exit(self, proc):
+        """(sensor_executor 上で実行) 落ちたモーターノードの後始末。停止操作と同じ手順で GPIO を取り戻す"""
+        if self.proc_motor is not proc:
+            return  # すでに停止処理で片付いている
+        self.sensor_ctl("motor", 0)
+        tail = read_log_tail(sensor_log_path("motor"))
+        emit_robot_event("robot_event",
+                         f"ROS モーター操作のノードが終了したため、OFF にしました (終了コード {proc.returncode})。"
+                         + (f"出力: {tail}" if tail else ""), level="error")
 
     def _notify_motor_unavailable(self, command_data):
         """モーター未初期化で移動指示を捨てたことを知らせる (操作中は指示が連続するので5秒に1回まで)"""
@@ -1481,6 +1507,10 @@ class RosSubscriberNode(Node):
         if now - self._last_motor_unavailable_notice < 5.0:
             return
         self._last_motor_unavailable_notice = now
+        if self.proc_motor:
+            self.get_logger().warn("Move command ignored: motors are controlled by the ROS motor node")
+            emit_robot_event("robot_event", "ROS モーター操作中のため、この移動の指示は実行されません。ROS モーター操作を OFF にしてください。", level="warning")
+            return
         reason = f" (初期化エラー: {self.motor_init_error})" if self.motor_init_error else ""
         self.get_logger().warn(f"Move command ignored: motor controller is not available{reason}")
         emit_robot_event("robot_event", f"モーターが使えないため移動できません{reason}。ロボットの再起動や、別のプログラムが GPIO を使用していないか確認してください。", level="error")
@@ -1580,6 +1610,18 @@ class RosSubscriberNode(Node):
             log_prefix = "GPS"
             kill_pattern = "gpsd_client_node"
 
+        elif sensor_type == "motor":
+            proc_attr = "proc_motor"
+            # /<ID>/cmd_vel (geometry_msgs/Twist) でモーターを動かすノード。
+            # ピン割り当てを main.py とそろえるため、app/ を PYTHONPATH に入れて GritMotor を使わせる
+            app_dir = os.path.dirname(os.path.abspath(__file__))
+            env["PYTHONPATH"] = os.pathsep.join(p for p in (app_dir, env.get("PYTHONPATH")) if p)
+            command = ["ros2", "run", "gritcat_motor", "motor_node",
+                       "--ros-args",
+                       "-r", f"__ns:=/{CURRENT_ROBOT_ID}"]
+            log_prefix = "Motor"
+            kill_pattern = "gritcat_motor"
+
         else:
             self.get_logger().error(f"Unknown sensor type specified: {sensor_type}")
             return
@@ -1595,6 +1637,15 @@ class RosSubscriberNode(Node):
             self.get_logger().info(f"Ensuring no zombie {log_prefix} processes exist...")
             force_kill_os_process(kill_pattern)
             time.sleep(0.5)
+
+            if sensor_type == "motor":
+                # モーターの GPIO はノードと同時に確保できないので、起動前に手放す
+                try:
+                    self._release_motor_gpio()
+                except Exception as e:
+                    self.get_logger().error(f"Cannot hand over motor GPIO: {e}")
+                    raise RuntimeError(f"モーターの GPIO をノードに渡せません: {e}")
+                self._motor_node_exit_handled = False
 
             try:
                 self.get_logger().info(f"Starting {log_prefix}...")
@@ -1612,17 +1663,61 @@ class RosSubscriberNode(Node):
                 self.get_logger().info(f"{log_prefix} started. PID: {new_proc.pid}")
             except Exception as e:
                 self.get_logger().error(f"Failed to start {log_prefix}: {e}")
+                if sensor_type == "motor":
+                    self._reclaim_motor_gpio()
 
         else:
             # 停止処理
             self.get_logger().info(f"Stopping {log_prefix}...")
+            if sensor_type == "motor":
+                # ノードの終了を待つ間も確実に止まっているよう、先に STBY を切る
+                # (止めている最中の終了を「落ちた」と誤検出しないよう、検出も止める)
+                self._motor_node_exit_handled = True
+                self._set_motor_standby(False)
             if current_proc:
                 self._stop_subprocess(current_proc, log_prefix)
                 setattr(self, proc_attr, None)
-            
+
             # 念のため強制killも実行
             force_kill_os_process(kill_pattern)
+            if sensor_type == "motor":
+                self._reclaim_motor_gpio()
             self.get_logger().info(f"{log_prefix} stopped.")
+
+    def _set_motor_standby(self, enabled):
+        """モータードライバの STBY (GPIO22) を切り替える。False にするとモーターはすぐ止まる"""
+        if not self.h:
+            return
+        try:
+            lgpio.gpio_write(self.h, self.stby_pin, 1 if enabled else 0)
+        except Exception as e:
+            self.get_logger().error(f"Failed to set motor STBY: {e}")
+
+    def _release_motor_gpio(self):
+        """モーターノードに渡すため、モーターの GPIO (STBY 以外) を止めてから解放する"""
+        motor = self.my_motor
+        if not motor:
+            raise RuntimeError(self.motor_init_error or "モーターが初期化されていません")
+        self.my_motor = None  # これ以降の移動指示は実行しない
+        self.manual_move_deadline = None
+        motor.move(0, 0)
+        for driver in (motor.leftMD, motor.rightMD):
+            for pin in driver.pins.values():
+                lgpio.gpio_free(self.h, pin)
+
+    def _reclaim_motor_gpio(self):
+        """モーターノードが止まったあと、モーターの GPIO を取り戻して STBY を入れる"""
+        if self.my_motor is None and self.h:
+            try:
+                self.my_motor = GritMotor(self.h)
+                self.motor_init_error = None
+            except Exception as e:
+                # STBY は切ったままにする (モーターは動かない)
+                self.motor_init_error = str(e)
+                self.get_logger().error(f"Failed to reclaim motor GPIO: {e}")
+                emit_robot_event("robot_event", f"モーターの GPIO を取り戻せませんでした: {e}。ロボットを再起動してください。", level="error")
+                return
+        self._set_motor_standby(True)
 
     def _stop_subprocess(self, proc, name):
         """サブプロセスへSIGINT -> SIGKILLを送信して停止させる"""
@@ -1786,7 +1881,12 @@ class RosSubscriberNode(Node):
         # 未実行のセンサー起動/停止要求を破棄 (終了処理後にプロセスが立ち上がらないように)
         self.sensor_executor.shutdown(wait=False, cancel_futures=True)
 
-        # サブプロセス停止
+        # サブプロセス停止 (モーターノードは STBY を切ってから止める)
+        if self.proc_motor:
+            self._motor_node_exit_handled = True
+            self._set_motor_standby(False)
+            self._stop_subprocess(self.proc_motor, "Motor")
+            self.proc_motor = None
         if self.proc_cam: self._stop_subprocess(self.proc_cam, "Camera")
         if self.proc_imu: self._stop_subprocess(self.proc_imu, "IMU")
         if self.proc_gps: self._stop_subprocess(self.proc_gps, "GPS")
@@ -1795,12 +1895,14 @@ class RosSubscriberNode(Node):
         force_kill_os_process("camera_node")
         force_kill_os_process("bno055")
         force_kill_os_process("gpsd_client")
+        force_kill_os_process("gritcat_motor")
 
         # モーター/GPIO終了
         if self.h:
             if self.my_motor:
                 self.my_motor.move(0, 0)
                 self.my_motor.cleanup()
+            self._set_motor_standby(False)
             try:
                 #lgpio.gpio_write(self.h, self.relay_pin, 0)
                 lgpio.gpiochip_close(self.h)
@@ -1995,9 +2097,11 @@ async def get_status():
         bme = latest_bme_data.copy() if latest_bme_data else None
     
     wifi_ssid, wifi_rssi = get_cached_wifi_info()
+    node = globals().get("ros_node")
     return {
         "mode": system_state.get_mode(),
         "robot_id": CURRENT_ROBOT_ID,
+        "motor_ros": bool(node and node.proc_motor and node.proc_motor.poll() is None),
         "sensors": {
             "imu": imu,
             "bme": bme,
@@ -2018,6 +2122,12 @@ async def local_move(data: dict):
         "right": data.get("right", 0),
         "source": "local_dashboard"
     })
+    return {"status": "ok"}
+
+@app.post("/api/motor_ros")
+async def set_motor_ros(data: dict):
+    """ROS モーター操作 (cmd_vel でモーターを動かすノード) の ON/OFF。センサーの ON/OFF と同じ仕組みで処理する"""
+    command_queue.put({"command": "sensor", "sensor_type": "motor", "bin": 1 if data.get("enable") else 0})
     return {"status": "ok"}
 
 @app.post("/api/mode")
@@ -2201,7 +2311,7 @@ def explain_git_error(message):
         return f"{GIT_AUTH_HINT} ({message.strip()[:150]})"
     return message
 # 更新で変更があったら自動でビルドする ROS パッケージ (ロボット側リポジトリで管理しているもの)
-AUTO_BUILD_PACKAGES = ("gritcat_utils", "gpsd_driver")
+AUTO_BUILD_PACKAGES = ("gritcat_utils", "gpsd_driver", "gritcat_motor")
 # 更新後も残す、ロボットごとのファイル (リポジトリから消える更新を取り込んでも消さない)
 PRESERVED_FILES = ("config.json",)
 
@@ -2493,7 +2603,18 @@ DASHBOARD_HTML = """
                     Loading status...
                 </div>
             </div>
-            
+
+            <!-- ROS モーター操作 -->
+            <div class="card">
+                <h2 class="section-title">ROS モーター操作</h2>
+                <p class="hint">ON にすると、ROS の <code>/&lt;ロボットID&gt;/cmd_vel</code> (geometry_msgs/Twist) でモーターを動かします。ON の間はブラウザやプログラムからの移動の指示は実行されません。指示が 0.5 秒届かないと止まります。</p>
+                <p style="font-size:0.9em;">現在: <b id="motorRosState">---</b></p>
+                <div style="display:flex; gap:8px;">
+                    <button class="btn btn-move" style="flex:1; margin-top:0;" onclick="setMotorRos(true)">ON</button>
+                    <button class="btn" style="flex:1; margin-top:0; background:#6b7280; color:white;" onclick="setMotorRos(false)">OFF</button>
+                </div>
+            </div>
+
         </div>
 
         <!-- システム設定 -->
@@ -2703,6 +2824,7 @@ DASHBOARD_HTML = """
                     CPU温度: <b>${stat.sensors.cpu_temp} ℃</b><br>
                     Wi-Fi: <b>${stat.sensors.wifi.ssid}</b> (${stat.sensors.wifi.rssi} dBm)
                 `;
+                document.getElementById('motorRosState').innerText = stat.motor_ros ? "ON" : "OFF";
             } catch(e) {
                 console.warn("Status update failed (server might be busy)");
             }
@@ -2719,6 +2841,16 @@ DASHBOARD_HTML = """
             });
             // 即座にステータス表示に反映
             updateStatus();
+        }
+
+        async function setMotorRos(enable) {
+            await fetch('/api/motor_ros', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({enable: enable})
+            });
+            // ノードの起動/停止は数秒かかるので、少し待ってから表示を更新する
+            setTimeout(updateStatus, 4000);
         }
 
         async function saveConfig() {

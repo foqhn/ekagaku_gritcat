@@ -6,7 +6,7 @@
 #   動作確認済みのバージョンに固定し、リポジトリ側のファイルは一切書き換えない。
 #   GritCat 用の起動ファイル・パラメータは gritcat_utils パッケージにある:
 #     ros2 launch gritcat_utils bno055.launch.py namespace:=<ロボットID>
-# - その後 GritCat のパッケージ (bno055, gritcat_utils, gpsd_driver) をビルドする。
+# - その後 GritCat のパッケージ (bno055, gritcat_utils, gpsd_driver, gritcat_motor) をビルドする。
 #
 # オプション:
 #   --reset-bno055   bno055 に手作業の変更があれば破棄して元に戻す
@@ -58,7 +58,7 @@ echo "bno055: $(git -C bno055 describe --tags --always)"
 
 echo "=== ビルドします ==="
 cd "$WS"
-colcon build --packages-select bno055 gritcat_utils gpsd_driver
+colcon build --packages-select bno055 gritcat_utils gpsd_driver gritcat_motor
 
 echo
 echo "完了しました。ロボットのプログラムを再起動してください: sudo systemctl restart gritcat-system"
