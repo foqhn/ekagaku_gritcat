@@ -1,5 +1,8 @@
 """
-cmd_vel (geometry_msgs/Twist) を受け取り、GritCat の左右のモーターを動かすノード。
+GritCat のモーターを ROS のトピックで動かすノード。次の 2 つを受け付け、最後に届いた方で動かす。
+- cmd_vel (geometry_msgs/Twist): 前進と旋回。同じ側の 2 つのモーターは同じ速度になる
+- motor/wheels (std_msgs/Float32MultiArray): 4 つのモーターの速度 (-100〜100) を別々に指定する。
+  順番は [左ドライバ A, 左ドライバ B, 右ドライバ A, 右ドライバ B]。範囲外の値は -100〜100 に収める
 
 main.py が「ROS モーター操作」を ON にしたときに子プロセスとして起動する (センサーノードと同じ扱い)。
 - モーターの GPIO は main.py から受け渡される。STBY (GPIO22) は main.py が持ったままにし、
@@ -8,7 +11,7 @@ main.py が「ROS モーター操作」を ON にしたときに子プロセス�
     left  = (linear.x / max_linear - angular.z / max_angular) * 100
     right = (linear.x / max_linear + angular.z / max_angular) * 100
   100 を超えるときは、左右の比を保ったまま大きい方が 100 になるよう縮める
-- cmd_vel が timeout 秒 (初期値 0.5 秒) 届かなければ止める
+- cmd_vel・motor/wheels のどちらも timeout 秒 (初期値 0.5 秒) 届かなければ止める
 
 モーターのピン割り当ては main.py と同じ GritMotor (app/src/motor_controller.py) を使うため、
 app/ を PYTHONPATH に入れて起動する。main.py から起動するときは main.py が設定する。手動で試すとき:
@@ -23,6 +26,7 @@ from geometry_msgs.msg import Twist
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
+from std_msgs.msg import Float32MultiArray
 
 try:
     from src.motor_controller import GritMotor
@@ -42,6 +46,13 @@ def twist_to_speeds(linear, angular, max_linear, max_angular):
     return int(round(left)), int(round(right))
 
 
+def wheels_to_speeds(values):
+    """motor/wheels の 4 つの値を、GritMotor.move4 に渡す速度 (-100〜100 の整数) にする。使えない値なら None"""
+    if len(values) != 4 or not all(math.isfinite(v) for v in values):
+        return None
+    return tuple(int(round(max(-100.0, min(100.0, v)))) for v in values)
+
+
 class MotorNode(Node):
 
     def __init__(self):
@@ -58,12 +69,14 @@ class MotorNode(Node):
 
         self.h = lgpio.gpiochip_open(0)
         self.motor = GritMotor(self.h)
-        self.speeds = (0, 0)
+        # 左ドライバ A・B、右ドライバ A・B の速度
+        self.speeds = (0, 0, 0, 0)
         self.last_cmd_time = None
 
         # best_effort の購読は、送信側が reliable でも best_effort でもつながる。古い指示は溜めない
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(Twist, 'cmd_vel', self.cmd_vel_callback, qos)
+        self.create_subscription(Float32MultiArray, 'motor/wheels', self.wheels_callback, qos)
         self.create_timer(0.05, self.check_timeout)
         self.get_logger().info(
             f'Motor node started (max_linear={self.max_linear}, max_angular={self.max_angular}, '
@@ -75,21 +88,30 @@ class MotorNode(Node):
             self.get_logger().warn(f'Ignored cmd_vel with invalid value: linear.x={linear}, angular.z={angular}')
             return
         self.last_cmd_time = time.monotonic()
-        self.set_speeds(*twist_to_speeds(linear, angular, self.max_linear, self.max_angular))
+        left, right = twist_to_speeds(linear, angular, self.max_linear, self.max_angular)
+        self.set_speeds((left, left, right, right))
+
+    def wheels_callback(self, msg):
+        speeds = wheels_to_speeds(msg.data)
+        if speeds is None:
+            self.get_logger().warn(f'Ignored motor/wheels: need 4 finite values, got {list(msg.data)}')
+            return
+        self.last_cmd_time = time.monotonic()
+        self.set_speeds(speeds)
 
     def check_timeout(self):
-        """cmd_vel が timeout 秒届かなければ止める"""
+        """cmd_vel・motor/wheels が timeout 秒届かなければ止める"""
         if self.last_cmd_time is None or time.monotonic() - self.last_cmd_time < self.timeout:
             return
         self.last_cmd_time = None
-        if self.speeds != (0, 0):
-            self.get_logger().warn(f'No cmd_vel for {self.timeout}s. Stopping motors.')
-            self.set_speeds(0, 0)
+        if self.speeds != (0, 0, 0, 0):
+            self.get_logger().warn(f'No motor command for {self.timeout}s. Stopping motors.')
+            self.set_speeds((0, 0, 0, 0))
 
-    def set_speeds(self, left, right):
-        if (left, right) != self.speeds:
-            self.motor.move(left, right)
-            self.speeds = (left, right)
+    def set_speeds(self, speeds):
+        if speeds != self.speeds:
+            self.motor.move4(*speeds)
+            self.speeds = speeds
 
     def close(self):
         """モーターを止めて GPIO を解放する (main.py が取り戻せるように)"""

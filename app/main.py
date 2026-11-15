@@ -2607,7 +2607,7 @@ DASHBOARD_HTML = """
             <!-- ROS モーター操作 -->
             <div class="card">
                 <h2 class="section-title">ROS モーター操作</h2>
-                <p class="hint">ON にすると、ROS の <code>/&lt;ロボットID&gt;/cmd_vel</code> (geometry_msgs/Twist) でモーターを動かします。ON の間はブラウザやプログラムからの移動の指示は実行されません。指示が 0.5 秒届かないと止まります。</p>
+                <p class="hint">ON にすると、ROS の <code>/&lt;ロボットID&gt;/cmd_vel</code> (geometry_msgs/Twist) または <code>/&lt;ロボットID&gt;/motor/wheels</code> (std_msgs/Float32MultiArray、4 つのモーターを別々に指定) でモーターを動かします。ON の間はブラウザやプログラムからの移動の指示は実行されません。指示が 0.5 秒届かないと止まります。</p>
                 <p style="font-size:0.9em;">現在: <b id="motorRosState">---</b></p>
                 <div style="display:flex; gap:8px;">
                     <button class="btn btn-move" style="flex:1; margin-top:0;" onclick="setMotorRos(true)">ON</button>

@@ -125,7 +125,12 @@ class GritMotor:
     def move(self, left_motor_speed, right_motor_speed):
         self.leftMD.motor(left_motor_speed,left_motor_speed)
         self.rightMD.motor(right_motor_speed,right_motor_speed)
-    
+
+    def move4(self, left_a_speed, left_b_speed, right_a_speed, right_b_speed):
+        """4つのモーターを別々の速度 (-100〜100) で動かす。順番は左ドライバ A・B、右ドライバ A・B"""
+        self.leftMD.motor(left_a_speed, left_b_speed)
+        self.rightMD.motor(right_a_speed, right_b_speed)
+
     def cleanup(self):
         self.leftMD.cleanup()
         self.rightMD.cleanup()
