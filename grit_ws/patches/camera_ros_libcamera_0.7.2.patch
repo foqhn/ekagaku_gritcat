@@ -1,0 +1,46 @@
+camera_ros 0.7.0 を libcamera v0.7.2 (ROS 2 Jazzy) で使うための修正。setup_ros_packages.sh が当てる。
+
+症状: 撮影を始めた直後に libcamera の補助プロセス (raspberrypi_ipa_proxy) が
+  "FATAL Serializer control_serializer.cpp:626 A list of V4L2 controls requires a ControlInfoMap"
+  で落ち、画像が 1 枚も出ない (Raspberry Pi 4 + Camera Module v2 / IMX219 で確認)。
+修正:
+  1. ParameterHandler.hpp: 制御値のリストを ID 表 (libcamera::controls::controls) 付きで作る。
+     ID 表が無いと V4L2 用のリストとして補助プロセスへ送られ、撮影開始 (Camera::start) で落ちる
+  2. CameraNode.cpp: process() の move_control_values() を止める。1 だけでは撮影開始の約 0.2 秒後にまだ落ちた。
+     影響: ノードの実行中に制御値 (露出など) を変えても反映されない。起動時に渡す値は 1 により効く
+gritcat04 で手作業 (sed) で直した内容と同じ。詳しくは「GritCat Jazzy 移行 作業記録」4-3-1。
+
+diff --git a/src/CameraNode.cpp b/src/CameraNode.cpp
+index 29da64b..a74cc52 100644
+--- a/src/CameraNode.cpp
++++ b/src/CameraNode.cpp
+@@ -771,7 +771,7 @@ CameraNode::process(libcamera::Request *const request)
+ 
+     // queue the request again for the next frame and update controls
+     request->reuse(libcamera::Request::ReuseBuffers);
+-    parameter_handler.move_control_values(request->controls());
++    // parameter_handler.move_control_values(request->controls());
+ 
+     for (const auto &[id, value] : request->controls()) {
+       const std::string &name = libcamera::controls::controls.at(id)->name();
+diff --git a/src/ParameterHandler.hpp b/src/ParameterHandler.hpp
+index 7a03b53..27eade8 100644
+--- a/src/ParameterHandler.hpp
++++ b/src/ParameterHandler.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "ParameterConflictHandler.hpp"
+ #include <functional>
++#include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
+ #include <mutex>
+ #include <rclcpp/node_interfaces/node_parameters_interface.hpp>
+@@ -54,7 +55,7 @@ private:
+ 
+   std::unordered_map<std::string, const control_info_t> camera_controls;
+ 
+-  libcamera::ControlList control_values;
++  libcamera::ControlList control_values {libcamera::controls::controls};
+   std::mutex control_values_lock;
+ 
+   std::unordered_map<std::string, rcl_interfaces::msg::ParameterDescriptor> parameter_descriptors;
