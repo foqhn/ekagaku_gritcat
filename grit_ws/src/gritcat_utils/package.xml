@@ -7,6 +7,13 @@
   <maintainer email="t.hararelu2530@gmail.com">grit</maintainer>
   <license>TODO: License declaration</license>
 
+  <!-- launch/bno055.launch.py で使用 (bno055 は https://github.com/flynneva/bno055 を grit_ws/src に置く) -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>bno055</exec_depend>
+  <!-- launch/ydlidar.launch.py で使用 (2D LiDAR を付けたロボットだけ。setup_ros_packages.sh に with-lidar オプションを付けて取得) -->
+  <exec_depend>ydlidar_ros2_driver</exec_depend>
+
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>

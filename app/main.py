@@ -3,10 +3,13 @@
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Imu, Image, MagneticField, NavSatFix, NavSatStatus
+from rclpy.qos import QoSProfile, HistoryPolicy, ReliabilityPolicy
+from sensor_msgs.msg import Imu, Image, MagneticField, NavSatFix, NavSatStatus, LaserScan
 
+import os
 import ctypes
 import asyncio
+import fractions
 import cv2
 import threading
 import base64
@@ -28,7 +31,13 @@ import math
 import csv
 from datetime import datetime
 
-import lgpio
+# シミュレータ (Gazebo) モード: GRITCAT_SIM=1 で起動すると lgpio / I2C を使わず、
+# モーター・BME280・MCP23017 を src/sim_hardware.py の代替クラスに、センサーを Gazebo のブリッジに置き換える
+SIM_MODE = os.environ.get("GRITCAT_SIM", "") == "1"
+if SIM_MODE:
+    lgpio = None
+else:
+    import lgpio
 # OLED はなくてもロボットとして動作できるので、ライブラリ (luma.oled/Pillow) が無くても起動を止めない
 try:
     from src.oled import OLEDDisplay
@@ -36,13 +45,16 @@ try:
 except Exception as e:
     OLEDDisplay = None
     _oled_import_error = e
-from src.motor_controller import GritMotor
 from src.system_info import get_wifi_info, get_cpu_temperature
 from src.i2c_utils import scan_i2c_bus
 from src.config_manager import ConfigManager
 from src import dashboard_auth
-from src.bme280_lgpio import BME280
-from src.mcp23017 import MCP23017
+if SIM_MODE:
+    from src.sim_hardware import SimMotor, SimBME280, SimMCP23017 as MCP23017, sim_settings
+else:
+    from src.motor_controller import GritMotor
+    from src.bme280_lgpio import BME280
+    from src.mcp23017 import MCP23017
 from src import vision
 
 import subprocess
@@ -68,6 +80,8 @@ latest_image_msg = None
 latest_image_time = 0.0  # 最後にカメラ画像を受信した時刻 (time.monotonic)。スナップショットの鮮度判定に使う
 latest_mag_msg = None
 latest_gps_msg = None
+latest_scan_msg = None   # 2D LiDAR (YDLIDAR X4 Pro) の最新スキャン
+latest_scan_time = 0.0   # 受信時刻 (time.monotonic)。止まったスキャンを送らないために使う
 latest_system_info = {}
 latest_bme_data = None
 
@@ -79,6 +93,7 @@ last_debug_update_time = 0.0
 imu_lock = threading.Lock()
 image_lock = threading.Lock()
 gps_lock = threading.Lock()
+scan_lock = threading.Lock()
 system_info_lock = threading.Lock()
 bme_lock = threading.Lock()
 debug_image_lock = threading.Lock()
@@ -124,10 +139,78 @@ command_queue = queue.Queue()
 shutdown_event = threading.Event()
 
 # --- デッドマン (手動操作の通信途絶時の自動停止) ---
-# Web UI は操作ボタンを押している間 0.2秒ごとに move を送り直す。
-# 手動操作の move がこの秒数届かなければモーターを止める (ユーザープログラムの move は対象外)
-DEADMAN_TIMEOUT_SEC = 1.0
+# 手動操作の move には「有効時間 (lease_ms)」が付いていて、ロボットはその時間が過ぎたら自分で止まる
+# (ユーザープログラムの move は対象外)。
+#  - 押している間モード: Web UI が 0.2秒ごとに 0.6秒の move を送り直す → 送り直しが途絶えると 0.6秒で止まる
+#  - 1回 n 秒モード: n 秒の move を1回だけ送る → n 秒後に止まる (停止指示が遅れても止まる)
+DEADMAN_TIMEOUT_SEC = 1.0      # 有効時間の付いていない move (古い Web UI・ローカルダッシュボード) の既定値
+MIN_MOVE_LEASE_SEC = 0.1
+MAX_MOVE_LEASE_SEC = 3.0       # 1回の指示で動いてよい最長時間
 MANUAL_MOVE_SOURCES = ("remote", "local_dashboard")
+# 通信の詰まりで遅れて届いた移動指示は実行しない (詰まりが解けた後に古い指示で走り出すのを防ぐ)
+STALE_MOVE_MS = 300
+
+
+class MoveStalenessFilter:
+    """
+    Web UI が move に付けた送信時刻 t (ブラウザの performance.now, ms) と受信時刻の差から、遅れて届いた指示を見分ける。
+    PC とロボットの時計は合っていないので、差の最小値を「通常の遅延」の基準にし、基準からどれだけ遅れたかで判断する。
+    時計の進み方のわずかなずれで誤判定しないよう、基準は1秒あたり1msずつ緩める。
+    sid (Web UI の接続ごとの番号) が変わったら基準と通し番号を数え直す (再読み込みで performance.now が0に戻るため)。
+    遅れた状態が REBASE_AFTER_MS 続いたら、一時的な詰まりではなく経路が変わって遅延が増えたとみなし、基準を取り直す
+    (詰まりが解けたときの溜まった指示は短時間にまとめて届くので、その間は捨てられる)。
+    """
+    BASELINE_RELAX_MS_PER_SEC = 1.0
+    REBASE_AFTER_MS = 2000.0
+
+    def __init__(self, stale_ms=STALE_MOVE_MS):
+        self.stale_ms = stale_ms
+        self.reset()
+
+    def reset(self, sid=None):
+        self.sid = sid
+        self.baseline = None
+        self.baseline_at = None
+        self.last_seq = None
+        self.stale_since = None
+
+    def check(self, sent_ms, seq=None, sid=None, now_ms=None):
+        """戻り値: (新しい指示か, 基準からの遅れ ms)。順番が逆転・重複した指示は古いものとして扱う"""
+        if now_ms is None:
+            now_ms = time.monotonic() * 1000.0
+        if sid != self.sid:
+            self.reset(sid)
+        if seq is not None and self.last_seq is not None and seq <= self.last_seq:
+            return False, None
+        offset = now_ms - float(sent_ms)
+        if self.baseline is None:
+            self.baseline = offset
+        else:
+            relaxed = self.baseline + (now_ms - self.baseline_at) / 1000.0 * self.BASELINE_RELAX_MS_PER_SEC
+            self.baseline = min(relaxed, offset)
+        self.baseline_at = now_ms
+        if seq is not None:
+            self.last_seq = seq
+        delay = offset - self.baseline
+        if delay <= self.stale_ms:
+            self.stale_since = None
+            return True, delay
+        if self.stale_since is None:
+            self.stale_since = now_ms
+        elif now_ms - self.stale_since >= self.REBASE_AFTER_MS:
+            # 遅れが続いている = 遅延が増えた状態が普通になった。基準を取り直し、この指示から受け付ける
+            self.baseline = offset
+            self.stale_since = None
+            return True, 0.0
+        return False, delay
+
+
+def move_lease_sec(command_data):
+    """move の有効時間 (秒)。指定がなければ DEADMAN_TIMEOUT_SEC、範囲外は切り詰める"""
+    lease_ms = command_data.get("lease_ms")
+    if lease_ms is None:
+        return DEADMAN_TIMEOUT_SEC
+    return min(MAX_MOVE_LEASE_SEC, max(MIN_MOVE_LEASE_SEC, float(lease_ms) / 1000.0))
 
 # --- OS の電源操作 (シャットダウン/再起動) ---
 # gritcat ユーザーで動いているため sudo が必要。sudoers にはこの2コマンドだけを許可する
@@ -142,6 +225,8 @@ POWER_PERMISSION_MISSING = ("電源操作の権限がありません。ロボッ
 
 def can_control_power(action):
     """パスワードなしで電源操作コマンドを実行できるか (sudo -l で確認するだけで実行はしない)"""
+    if SIM_MODE:
+        return False  # シミュレータを動かしている PC をシャットダウンしない
     try:
         r = subprocess.run(["sudo", "-n", "-l", *POWER_COMMANDS[action]],
                            capture_output=True, timeout=5)
@@ -151,6 +236,9 @@ def can_control_power(action):
 
 def run_power_command(action):
     """OS をシャットダウン/再起動する。成功すればこの後プロセスは終了する。失敗時は False"""
+    if SIM_MODE:
+        print(f"[SIM] Power command '{action}' ignored in simulator mode.")
+        return False
     try:
         r = subprocess.run(["sudo", "-n", *POWER_COMMANDS[action]], capture_output=True, text=True, timeout=15)
         if r.returncode == 0:
@@ -160,7 +248,7 @@ def run_power_command(action):
         print(f"Power command error ({action}): {e}")
     return False
 
-SENSOR_DISPLAY_NAMES = {"cam": "カメラ", "imu": "IMU", "gps": "GPS"}
+SENSOR_DISPLAY_NAMES = {"cam": "カメラ", "imu": "IMU", "gps": "GPS", "lidar": "LiDAR"}
 # センサーノード (ros2 run/launch) の出力の保存先。起動のたびに上書き
 SENSOR_LOG_DIR = "/tmp/gritcat-sensors"
 SENSOR_STARTUP_CHECK_SEC = 3.0  # 起動後この秒数たっても動いていれば「起動成功」とみなす
@@ -188,6 +276,8 @@ class NullOLED:
 
 def init_oled():
     """OLED を初期化する。失敗してもシステムは止めず、(oled, エラー内容) を返す"""
+    if SIM_MODE:
+        return NullOLED(), None
     if OLEDDisplay is None:
         return NullOLED(), f"OLED ライブラリを読み込めません: {_oled_import_error}"
     try:
@@ -220,6 +310,17 @@ else:
 
 print(f"Target WebSocket URI: {TARGET_URI}{CURRENT_ROBOT_ID}")
 
+SIM_SETTINGS = sim_settings(config) if SIM_MODE else {}
+if SIM_MODE:
+    print(f"[SIM] Simulator mode (Gazebo). Settings: {SIM_SETTINGS}")
+
+# 実機のカメラは逆さに取り付けてあるので、画像を上下左右反転して正立にする。シミュレータのカメラは正立
+CAMERA_UPSIDE_DOWN = not SIM_MODE
+
+def to_upright(cv_img):
+    """カメラ画像を取り付け向きに合わせて正立にする (実機: flip code -1 で両軸反転)"""
+    return cv2.flip(cv_img, -1) if CAMERA_UPSIDE_DOWN else cv_img
+
 # ==========================================================
 # カメラ設定 (撮影と配信を分けて管理。ローカルダッシュボードから変更し config.json の "camera" に保存)
 #   撮影: カメラノードの解像度/FPS。画像処理ブロックやスナップショットはこの解像度
@@ -228,11 +329,13 @@ print(f"Target WebSocket URI: {TARGET_URI}{CURRENT_ROBOT_ID}")
 CAMERA_DEFAULTS = {
     "capture_width": 320, "capture_height": 240, "capture_fps": 5,
     "stream_width": 320, "stream_fps": 5,
+    "stream_max_kbps": 200,  # 映像配信のビットレートの上限 (kbps)。0 なら上限なし (aiortc の既定のまま)
     "sensor_mode": "",   # camera_ros の sensor_mode。空ならドライバ (libcamera) に任せる
 }
 CAPTURE_RESOLUTIONS = [(320, 240), (640, 480), (800, 600), (1280, 720)]
 STREAM_WIDTHS = [320, 480, 640]
 CAMERA_FPS_CHOICES = [5, 10, 15]
+STREAM_MAX_KBPS_CHOICES = [100, 150, 200, 300, 500, 1000, 0]
 # センサーの読み出しモード。libcamera に任せると低解像度ではセンサー中央を切り取るモードが選ばれ、
 # 画角が狭くなる (例: IMX219 の 640x480 モードは中央 1280x960 のみ)。
 # 全画角を 2x2 ビニングで読むモードを指定すると、画角を保ったまま撮影解像度に縮小される。
@@ -262,7 +365,39 @@ def validate_camera_settings(data):
         raise ValueError("配信の横幅は撮影の横幅以下にしてください")
     if s["stream_fps"] > s["capture_fps"]:
         raise ValueError("配信FPSは撮影FPS以下にしてください (超えた分は同じ画像の再送になるだけです)")
+    if s["stream_max_kbps"] not in STREAM_MAX_KBPS_CHOICES:
+        raise ValueError(f"未対応のビットレート上限です: {s['stream_max_kbps']}")
     return s
+
+
+# --- 映像配信のビットレート上限 ---
+# aiortc の映像エンコーダー (VP8 / H.264) は、目標ビットレートをモジュールの定数 (既定・最小・最大) の範囲に収める。
+# 公式の設定項目がないため、この定数を書き換えて上限をかける。エンコーダーは定数を使うたびに読むので、
+# 新しい接続は最初から、既存の接続もブラウザからの帯域推定 (REMB) が届いた時点で上限内に収まる。
+# VP8 の最小値は 250 kbps なので、上限がそれより低いときは最小値も下げる (下げないと上限を超えて送ってしまう)
+MIN_STREAM_BITRATE = 50_000  # 回線が混んだときに下げてよい下限 (bps)
+try:
+    from aiortc.codecs import vpx as _aiortc_vpx, h264 as _aiortc_h264
+    _CODEC_BITRATE_DEFAULTS = {
+        m: (m.DEFAULT_BITRATE, m.MIN_BITRATE, m.MAX_BITRATE) for m in (_aiortc_vpx, _aiortc_h264)
+    }
+except (ImportError, AttributeError) as e:  # aiortc の作りが変わった場合は上限をかけずに動かす
+    print(f"Warning: video bitrate cap is unavailable ({e})")
+    _CODEC_BITRATE_DEFAULTS = {}
+
+
+def apply_stream_bitrate_cap(max_kbps):
+    """映像エンコーダーの目標ビットレートの上限を max_kbps にする。0 なら aiortc の既定に戻す"""
+    for module, (default, minimum, maximum) in _CODEC_BITRATE_DEFAULTS.items():
+        if max_kbps:
+            cap = int(max_kbps) * 1000
+            module.MAX_BITRATE = min(maximum, cap)
+            module.MIN_BITRATE = min(minimum, max(MIN_STREAM_BITRATE, cap // 4))
+            module.DEFAULT_BITRATE = min(default, cap)
+        else:
+            module.DEFAULT_BITRATE, module.MIN_BITRATE, module.MAX_BITRATE = default, minimum, maximum
+    if _CODEC_BITRATE_DEFAULTS:
+        print(f"Video bitrate cap: {f'{max_kbps} kbps' if max_kbps else 'none'}")
 
 try:
     camera_settings = validate_camera_settings(config.get("camera", {}))
@@ -270,10 +405,46 @@ except (ValueError, TypeError) as e:
     print(f"Invalid camera settings in config.json ({e}). Using defaults.")
     camera_settings = dict(CAMERA_DEFAULTS)
 camera_settings_lock = threading.Lock()
+apply_stream_bitrate_cap(camera_settings["stream_max_kbps"])
 
 def get_camera_settings():
     with camera_settings_lock:
         return dict(camera_settings)
+
+# ==========================================================
+# センサー値のリアルタイム送信 (Web UI への表示用。config.json の "telemetry" に保存)
+#   通信量を抑えることを優先する。細かい時間間隔の値が必要なときはログ記録 (10Hz) を使う
+# ==========================================================
+TELEMETRY_RATE_CHOICES = [1, 2, 5, 10, 30]   # 1秒あたりの送信回数 (Hz)
+TELEMETRY_DEFAULTS = {"rate_hz": 5}
+
+def validate_telemetry_settings(data):
+    s = {"rate_hz": int(data.get("rate_hz", TELEMETRY_DEFAULTS["rate_hz"]))}
+    if s["rate_hz"] not in TELEMETRY_RATE_CHOICES:
+        raise ValueError(f"未対応の送信回数です: {s['rate_hz']}")
+    return s
+
+try:
+    telemetry_settings = validate_telemetry_settings(config.get("telemetry", {}))
+except (ValueError, TypeError) as e:
+    print(f"Invalid telemetry settings in config.json ({e}). Using defaults.")
+    telemetry_settings = dict(TELEMETRY_DEFAULTS)
+
+# 実際の送信量 (直近の数秒の平均)。ローカルダッシュボードに表示する
+telemetry_stats = {"kbps": None, "bytes_per_msg": None, "rate_hz": None}
+# 1回の送信ごとに WebSocket と TCP/IP の見出しで増える量 (バイト) の目安
+WS_OVERHEAD_BYTES = 70
+
+
+def round_floats(obj, digits):
+    """dict / list の中の小数を digits 桁に丸める (送信量を減らすため。表示には十分な桁数)"""
+    if isinstance(obj, float):
+        return round(obj, digits)
+    if isinstance(obj, dict):
+        return {k: round_floats(v, digits) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [round_floats(v, digits) for v in obj]
+    return obj
 
 # ==========================================================
 # ヘルパー関数
@@ -460,11 +631,32 @@ def stream_frame_size(settings):
     h = round(w * settings["capture_height"] / settings["capture_width"] / 2) * 2
     return w, h
 
+VIDEO_CLOCK_RATE = 90000  # WebRTC の映像のタイムスタンプの単位 (90 kHz)
+VIDEO_TIME_BASE = fractions.Fraction(1, VIDEO_CLOCK_RATE)
+
 class ROSCameraTrack(VideoStreamTrack):
     def __init__(self, ros_node):
         super().__init__()
         self.ros_node = ros_node
         self.last_frame_time = 0.0
+        self._ts_start = None   # 最初のフレームを送った時刻 (time.monotonic)
+        self._last_pts = -1
+
+    def _frame_timestamp(self):
+        """
+        フレームのタイムスタンプを実際の経過時間から付ける。
+        aiortc の next_timestamp() は 30fps 前提で 1 枚ごとに 1/30 秒分しか進めないため、
+        配信 FPS (5〜15) で送るとタイムスタンプが実際より遅れ、ブラウザ側で大きなジッターとして
+        扱われて受信の待ち時間 (遅延) が増える
+        """
+        now = time.monotonic()
+        if self._ts_start is None:
+            self._ts_start = now
+        pts = int((now - self._ts_start) * VIDEO_CLOCK_RATE)
+        if pts <= self._last_pts:
+            pts = self._last_pts + 1   # 必ず増えるようにする
+        self._last_pts = pts
+        return pts, VIDEO_TIME_BASE
 
     async def recv(self):
         """
@@ -481,8 +673,8 @@ class ROSCameraTrack(VideoStreamTrack):
             await asyncio.sleep(wait)
         
         self.last_frame_time = time.time()
-        
-        pts, time_base = await self.next_timestamp()
+
+        pts, time_base = self._frame_timestamp()
         
         cv_img = None
         
@@ -501,7 +693,7 @@ class ROSCameraTrack(VideoStreamTrack):
                         # ROSメッセージ -> OpenCV形式
                         cv_img = self.ros_node.bridge.imgmsg_to_cv2(latest_image_msg, 'bgr8')
                         # 生データは逆さなので反転して正立にする
-                        cv_img = cv2.flip(cv_img, -1)
+                        cv_img = to_upright(cv_img)
                     except Exception as e:
                         print(f"WebRTC Image conversion error: {e}")
 
@@ -654,6 +846,15 @@ class RobotController:
             if rssi is None: rssi = 0
             return {'rssi': rssi, 'ssid': ssid}
         
+        elif sensor_type == 'lidar':
+            # 2D LiDAR: 前後左右の最短距離 [m] と、1° ごとの距離 (ranges[0] が -180°、ranges[180] が 0° = 前)
+            with scan_lock:
+                msg, age = latest_scan_msg, time.monotonic() - latest_scan_time
+            if msg is not None and age < LIDAR_SCAN_STALE_SEC:
+                return scan_to_dict(msg)
+            return {'front': None, 'left': None, 'back': None, 'right': None, 'nearest': None,
+                    'bin_deg': 1.0, 'angle_start': -180.0, 'ranges': [], 'points': 0}
+
         elif sensor_type == 'battery':
             # 現状はダミー値を返す
             return {'voltage': 0.0}
@@ -745,7 +946,7 @@ class RobotController:
             time.sleep(0.05)
         bgr = self.ros_node.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
         # カメラ取り付け向きに合わせて正立にし、MATLAB と同じ RGB の並びにする
-        return cv2.cvtColor(cv2.flip(bgr, -1), cv2.COLOR_BGR2RGB)
+        return cv2.cvtColor(to_upright(bgr), cv2.COLOR_BGR2RGB)
 
     # ----------------------------------------------------------
     #  画像処理 (OpenCV) ※ 旧方式 (レガシー)。ロボット内部に画像を1枚保持して処理する。
@@ -767,7 +968,7 @@ class RobotController:
                 # ROSメッセージ -> OpenCV画像変換
                 cv_img = self.ros_node.bridge.imgmsg_to_cv2(latest_image_msg, desired_encoding='bgr8')
                 # カメラ取り付け向きに合わせて正立にする
-                cv_img = cv2.flip(cv_img, -1)
+                cv_img = to_upright(cv_img)
                 return cv_img
             except Exception as e:
                 self.print(f"Image get error: {e}")
@@ -790,7 +991,7 @@ class RobotController:
                 # ROSメッセージ -> OpenCV画像変換
                 cv_img = self.ros_node.bridge.imgmsg_to_cv2(latest_image_msg, desired_encoding='bgr8')
                 # カメラ取り付け向きに合わせて正立にする (flip code -1: 両軸反転)
-                cv_img = cv2.flip(cv_img, -1)
+                cv_img = to_upright(cv_img)
                 
                 self._cv_image = cv_img
                 self._image_height, self._image_width = cv_img.shape[:2]
@@ -1269,10 +1470,19 @@ class RosSubscriberNode(Node):
             Imu, f'/{CURRENT_ROBOT_ID}/bno055/imu', self.imu_callback, 10)
         self.mag_subscription = self.create_subscription(
             MagneticField, f'/{CURRENT_ROBOT_ID}/bno055/mag', self.mag_callback, 10)
+        # 使うのは最新の1枚だけなので、溜めるのは1枚まで (10枚溜めると高解像度では数十MBになる)。
+        # BEST_EFFORT は RELIABLE の配信側ともつながり、取りこぼした画像の再送も待たない
+        image_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                               reliability=ReliabilityPolicy.BEST_EFFORT)
         self.image_subscription = self.create_subscription(
-            Image, f'/{CURRENT_ROBOT_ID}/camera/image_raw', self.image_callback, 10)
+            Image, f'/{CURRENT_ROBOT_ID}/camera/image_raw', self.image_callback, image_qos)
         self.gps_subscription = self.create_subscription(
             NavSatFix, f'/{CURRENT_ROBOT_ID}/gps/fix', self.gps_callback, 10)
+        # 2D LiDAR (YDLIDAR X4 Pro)。ydlidar_ros2_driver は SensorDataQoS (BEST_EFFORT) で /<ID>/scan に配信する
+        scan_qos = QoSProfile(history=HistoryPolicy.KEEP_LAST, depth=1,
+                              reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.scan_subscription = self.create_subscription(
+            LaserScan, f'/{CURRENT_ROBOT_ID}/scan', self.scan_callback, scan_qos)
         
         self.bridge = CvBridge()
 
@@ -1294,6 +1504,33 @@ class RosSubscriberNode(Node):
         self.motor_init_error = None
         self.bme280 = None
         
+        self.proc_sim_base = None
+        if SIM_MODE:
+            self._init_sim_hardware()
+        else:
+            self._init_real_hardware()
+
+        # --- 外部プロセス管理（カメラ、IMU、GPSのROSノード） ---
+        self.proc_cam = None 
+        self.proc_imu = None
+        self.proc_gps = None
+        self.proc_lidar = None
+        # センサープロセスの起動/停止は数秒かかるため、ROSスレッドを止めないよう専用スレッドで直列実行する
+        self.sensor_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensor_ctl")
+        atexit.register(self.cleanup) # プログラム終了時のクリーンアップ登録
+
+        self.command_queue = command_queue
+        # 手動操作で走行中のとき、停止すべき時刻 (time.monotonic)。None なら監視しない
+        self.manual_move_deadline = None
+        self.manual_move_warn_on_expiry = True  # 期限で止めたときに警告するか (1回 n 秒モードではしない)
+        # コマンド処理用タイマー (0.02秒間隔: 操作の遅延を抑える)
+        self.command_timer = self.create_timer(0.02, self.process_commands)
+        # 環境センサ読み取りタイマー (1.0秒間隔)
+        self.env_sensor_timer = self.create_timer(1.0, self.update_env_sensors)
+        self.get_logger().info('ROS Subscriber Node has been started.')
+
+    def _init_real_hardware(self):
+        """実機: モーター (GritMotor / lgpio)、BME280、MCP23017 を初期化する"""
         # モーターコントローラ (GritMotor / lgpio)
         try:
             self.h = lgpio.gpiochip_open(0)
@@ -1340,22 +1577,34 @@ class RosSubscriberNode(Node):
             self.get_logger().error(f'MCP23017 Init Error: {e}')
             self.mcp = None
 
-        # --- 外部プロセス管理（カメラ、IMU、GPSのROSノード） ---
-        self.proc_cam = None 
-        self.proc_imu = None
-        self.proc_gps = None
-        # センサープロセスの起動/停止は数秒かかるため、ROSスレッドを止めないよう専用スレッドで直列実行する
-        self.sensor_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensor_ctl")
-        atexit.register(self.cleanup) # プログラム終了時のクリーンアップ登録
-
-        self.command_queue = command_queue
-        # 手動操作で走行中のとき、停止すべき時刻 (time.monotonic)。None なら監視しない
-        self.manual_move_deadline = None
-        # コマンド処理用タイマー (0.02秒間隔: 操作の遅延を抑える)
-        self.command_timer = self.create_timer(0.02, self.process_commands)
-        # 環境センサ読み取りタイマー (1.0秒間隔)
-        self.env_sensor_timer = self.create_timer(1.0, self.update_env_sensors)
-        self.get_logger().info('ROS Subscriber Node has been started.')
+    def _init_sim_hardware(self):
+        """シミュレータ: Gazebo につながる代替クラスを使い、常時必要なブリッジ (走行指令・気圧) を起動する"""
+        self.my_motor = SimMotor(self, CURRENT_ROBOT_ID, SIM_SETTINGS)
+        self.bme280 = SimBME280(self, CURRENT_ROBOT_ID, SIM_SETTINGS)
+        self.mcp = MCP23017(self.get_logger())  # SIM では MCP23017 = SimMCP23017
+        self.mcp.setup(7, MCP23017.OUTPUT)  # Buzzer
+        self.mcp.setup(15, MCP23017.INPUT, pull_up=True)  # Button
+        gz = SIM_SETTINGS["gz_topic_prefix"]
+        command = ["ros2", "run", "ros_gz_bridge", "parameter_bridge",
+                   f"{gz}/cmd_vel@geometry_msgs/msg/Twist]gz.msgs.Twist",
+                   f"{gz}/air_pressure@sensor_msgs/msg/FluidPressure[gz.msgs.FluidPressure",
+                   f"{gz}/odometry@nav_msgs/msg/Odometry[gz.msgs.Odometry",
+                   "--ros-args",
+                   "-r", f"{gz}/cmd_vel:=/{CURRENT_ROBOT_ID}/cmd_vel",
+                   "-r", f"{gz}/air_pressure:=/{CURRENT_ROBOT_ID}/air_pressure",
+                   "-r", f"{gz}/odometry:=/{CURRENT_ROBOT_ID}/odometry"]
+        try:
+            os.makedirs(SENSOR_LOG_DIR, exist_ok=True)
+            with open(sensor_log_path("sim_base"), "w") as log_file:
+                self.proc_sim_base = subprocess.Popen(command, start_new_session=True,
+                                                      stdout=log_file, stderr=subprocess.STDOUT)
+            self.get_logger().info(f"[SIM] Base bridge started (cmd_vel, air_pressure, odometry). PID: {self.proc_sim_base.pid}")
+        except Exception as e:
+            self.my_motor = None
+            self.motor_init_error = f"ros_gz_bridge を起動できません: {e}"
+            self.get_logger().error(f"[SIM] {self.motor_init_error}")
+            emit_robot_event("robot_event", f"シミュレータとの接続を起動できませんでした: {e}。移動の指示は実行されません。", level="error")
+        self._last_motor_unavailable_notice = 0.0
 
     # --- コールバック関数群 ---
     def imu_callback(self, msg):
@@ -1378,6 +1627,12 @@ class RosSubscriberNode(Node):
         global latest_gps_msg
         with gps_lock:
             latest_gps_msg = msg
+
+    def scan_callback(self, msg):
+        global latest_scan_msg, latest_scan_time
+        with scan_lock:
+            latest_scan_msg = msg
+            latest_scan_time = time.monotonic()
 
     def update_env_sensors(self):
         """BME280から定期的にデータを取得"""
@@ -1420,9 +1675,11 @@ class RosSubscriberNode(Node):
                         continue
                     left_speed = int(command_data.get("left", 0))
                     right_speed = int(command_data.get("right", 0))
-                    # デッドマン: 手動操作で走行中のみ期限を設ける (停止指示やプログラムからの指示で解除)
+                    # デッドマン: 手動操作で走行中のみ、指示の有効時間を期限にする (停止指示やプログラムからの指示で解除)
                     if command_data.get("source") in MANUAL_MOVE_SOURCES and (left_speed or right_speed):
-                        self.manual_move_deadline = time.monotonic() + DEADMAN_TIMEOUT_SEC
+                        self.manual_move_deadline = time.monotonic() + move_lease_sec(command_data)
+                        # 1回 n 秒モードは期限で止まるのが正常なので、止まっても警告しない
+                        self.manual_move_warn_on_expiry = command_data.get("mode") != "jog"
                     else:
                         self.manual_move_deadline = None
                     # 速度が0でない場合、リレーをONにしてモーター電源を供給
@@ -1442,6 +1699,13 @@ class RosSubscriberNode(Node):
                     # ログ記録の開始/停止
                     bin_val = int(command_data.get("msg"))
                     self.log_data_csv(bin_val)
+                    # 結果の状態を Web UI に知らせる (トグルの表示を実際の状態に合わせるため)
+                    if bin_val == 1 and not self.is_logging:
+                        emit_robot_event("log_status", "ログ記録を開始できませんでした。ロボットのログを確認してください。",
+                                         level="error", logging=False)
+                    else:
+                        emit_robot_event("log_status", f"ログ記録を{'開始' if self.is_logging else '停止'}しました",
+                                         level="success" if self.is_logging else "info", logging=self.is_logging)
                 
                 elif command == "io":
                     # GPIO制御
@@ -1486,15 +1750,15 @@ class RosSubscriberNode(Node):
         emit_robot_event("robot_event", f"モーターが使えないため移動できません{reason}。ロボットの再起動や、別のプログラムが GPIO を使用していないか確認してください。", level="error")
 
     def _check_deadman(self):
-        """手動操作の move が DEADMAN_TIMEOUT_SEC 途絶えたらモーターを止める"""
+        """手動操作の move の有効時間が過ぎたら (送り直しが途絶えた、または1回 n 秒が終わった) モーターを止める"""
         if self.manual_move_deadline is None or time.monotonic() < self.manual_move_deadline:
             return
         self.manual_move_deadline = None
-        self.get_logger().warn(
-            f"Deadman: no manual move command for {DEADMAN_TIMEOUT_SEC}s. Stopping motors.")
         if self.my_motor:
             self.my_motor.move(0, 0)
-        emit_robot_event("robot_event", f"操作指示が{DEADMAN_TIMEOUT_SEC}秒途絶えたためモーターを停止しました", level="warning")
+        if self.manual_move_warn_on_expiry:
+            self.get_logger().warn("Deadman: manual move commands stopped arriving. Stopping motors.")
+            emit_robot_event("robot_event", "操作指示が途絶えたためモーターを停止しました", level="warning")
 
     def _sensor_ctl_with_feedback(self, sensor_type, bin_val):
         """sensor_ctl を実行し、結果をOLEDと Web UI に通知する (sensor_executor 上で実行)"""
@@ -1541,7 +1805,13 @@ class RosSubscriberNode(Node):
         bin_val: 1=Start, 0=Stop
         """
         env = os.environ.copy()
-        if sensor_type == "cam":
+        if SIM_MODE:
+            sim_cmd = self._sim_sensor_command(sensor_type)
+            if sim_cmd is None:
+                self.get_logger().error(f"Unknown sensor type specified: {sensor_type}")
+                return
+            proc_attr, command, log_prefix, kill_pattern = sim_cmd
+        elif sensor_type == "cam":
             proc_attr = "proc_cam"
             cam = get_camera_settings()  # 撮影解像度/FPSはローカルダッシュボードで設定
             command = [
@@ -1579,6 +1849,15 @@ class RosSubscriberNode(Node):
                        f"/gps/fix:=/{CURRENT_ROBOT_ID}/gps/fix"]
             log_prefix = "GPS"
             kill_pattern = "gpsd_client_node"
+
+        elif sensor_type == "lidar":
+            proc_attr = "proc_lidar"
+            # YDLIDAR X4 Pro。公式ドライバ ydlidar_ros2_driver (humble ブランチ) を GritCat 用のパラメータで起動する。
+            # 外部パッケージ側の launch/params は書き換えずに使う (bno055 と同じ方式)
+            command = ["ros2", "launch", "gritcat_utils", "ydlidar.launch.py",
+                       f"namespace:={CURRENT_ROBOT_ID}"]
+            log_prefix = "LiDAR"
+            kill_pattern = "ydlidar_ros2_driver"
 
         else:
             self.get_logger().error(f"Unknown sensor type specified: {sensor_type}")
@@ -1623,6 +1902,34 @@ class RosSubscriberNode(Node):
             # 念のため強制killも実行
             force_kill_os_process(kill_pattern)
             self.get_logger().info(f"{log_prefix} stopped.")
+
+    def _sim_sensor_command(self, sensor_type):
+        """シミュレータ: センサーの ON/OFF = Gazebo のセンサートピックを ROS 2 へ流すブリッジの起動/停止。
+        トピック名は実機のドライバと同じにする。戻り値 (proc_attr, command, log_prefix, kill_pattern)"""
+        gz = SIM_SETTINGS["gz_topic_prefix"]
+        rid = CURRENT_ROBOT_ID
+        table = {
+            "cam": ("proc_cam", "Camera", [
+                (f"{gz}/camera", "sensor_msgs/msg/Image", "gz.msgs.Image", f"/{rid}/camera/image_raw")]),
+            "imu": ("proc_imu", "IMU", [
+                (f"{gz}/imu", "sensor_msgs/msg/Imu", "gz.msgs.IMU", f"/{rid}/bno055/imu"),
+                (f"{gz}/magnetic_field", "sensor_msgs/msg/MagneticField", "gz.msgs.Magnetometer", f"/{rid}/bno055/mag")]),
+            "gps": ("proc_gps", "GPS", [
+                (f"{gz}/gps", "sensor_msgs/msg/NavSatFix", "gz.msgs.NavSat", f"/{rid}/gps/fix")]),
+            "lidar": ("proc_lidar", "LiDAR", [
+                (f"{gz}/scan", "sensor_msgs/msg/LaserScan", "gz.msgs.LaserScan", f"/{rid}/scan")]),
+        }
+        if sensor_type not in table:
+            return None
+        proc_attr, log_prefix, topics = table[sensor_type]
+        command = ["ros2", "run", "ros_gz_bridge", "parameter_bridge"]
+        command += [f"{gz_topic}@{ros_type}[{gz_type}" for gz_topic, ros_type, gz_type, _ in topics]
+        command += ["--ros-args"]
+        for gz_topic, _, _, ros_topic in topics:
+            command += ["-r", f"{gz_topic}:={ros_topic}"]
+        # pkill -f の検索パターン: このセンサーのブリッジだけに一致する
+        kill_pattern = f"parameter_bridge {topics[0][0]}@"
+        return proc_attr, command, log_prefix, kill_pattern
 
     def _stop_subprocess(self, proc, name):
         """サブプロセスへSIGINT -> SIGKILLを送信して停止させる"""
@@ -1790,11 +2097,22 @@ class RosSubscriberNode(Node):
         if self.proc_cam: self._stop_subprocess(self.proc_cam, "Camera")
         if self.proc_imu: self._stop_subprocess(self.proc_imu, "IMU")
         if self.proc_gps: self._stop_subprocess(self.proc_gps, "GPS")
+        if self.proc_lidar: self._stop_subprocess(self.proc_lidar, "LiDAR")
 
         # 念のため名前でkill
         force_kill_os_process("camera_node")
         force_kill_os_process("bno055")
         force_kill_os_process("gpsd_client")
+
+        # シミュレータ: 停止指令を送ってから常時ブリッジを止める
+        if SIM_MODE:
+            if self.my_motor:
+                self.my_motor.cleanup()
+                time.sleep(0.2)  # 停止指令がブリッジ経由で Gazebo に届くのを待つ
+                self.my_motor = None
+            if self.proc_sim_base:
+                self._stop_subprocess(self.proc_sim_base, "SimBridge")
+                self.proc_sim_base = None
 
         # モーター/GPIO終了
         if self.h:
@@ -1813,6 +2131,61 @@ class RosSubscriberNode(Node):
 # ==========================================================
 # データ変換ヘルパー
 # ==========================================================
+LIDAR_SCAN_STALE_SEC = 1.0  # これより古いスキャンは「LiDAR 停止中」とみなす
+LIDAR_SECTOR_HALF_DEG = 10.0  # 前後左右の距離は、その方向 ±10° の中の最短距離
+# Web UI へ送る間隔の下限。360 点で 1 回 約 1.5 KB あるので、センサー送信 (既定 5 Hz) より少なく 1 秒に 2.5 回までにする
+LIDAR_SEND_INTERVAL_SEC = 0.4
+
+
+def _scan_points(scan_msg):
+    """LaserScan を (角度[度], 距離[m]) のリストにする。範囲外・測定できなかった点は除く。
+    角度は ROS の決まりどおり、0° = 前、反時計回り (左) が正、-180〜180"""
+    points = []
+    angle = scan_msg.angle_min
+    for r in scan_msg.ranges:
+        if math.isfinite(r) and scan_msg.range_min <= r <= scan_msg.range_max:
+            deg = (math.degrees(angle) + 180.0) % 360.0 - 180.0
+            points.append((deg, r))
+        angle += scan_msg.angle_increment
+    return points
+
+
+def _sector_min(points, center_deg, half_deg=LIDAR_SECTOR_HALF_DEG):
+    """center_deg の方向 ±half_deg の中の最短距離 [m]。点がなければ None"""
+    best = None
+    for deg, r in points:
+        diff = abs((deg - center_deg + 180.0) % 360.0 - 180.0)
+        if diff <= half_deg and (best is None or r < best):
+            best = r
+    return best
+
+
+def scan_to_dict(scan_msg, bin_deg=1.0):
+    """LiDAR のスキャンを、ユーザープログラムと Web UI で扱いやすい形にまとめる。
+    ranges は bin_deg ごとの最短距離 (-180° から順、測定できなかった向きは None)"""
+    points = _scan_points(scan_msg)
+    n_bins = int(round(360.0 / bin_deg))
+    bins = [None] * n_bins
+    for deg, r in points:
+        i = int((deg + 180.0) // bin_deg) % n_bins
+        if bins[i] is None or r < bins[i]:
+            bins[i] = r
+    nearest = min(points, key=lambda p: p[1]) if points else None
+    return {
+        "front": _sector_min(points, 0.0),
+        "left": _sector_min(points, 90.0),
+        "back": _sector_min(points, 180.0),
+        "right": _sector_min(points, -90.0),
+        "nearest": {"angle": nearest[0], "distance": nearest[1]} if nearest else None,
+        "bin_deg": bin_deg,
+        "angle_start": -180.0,
+        "ranges": bins,
+        "points": len(points),
+        "range_min": scan_msg.range_min,
+        "range_max": scan_msg.range_max,
+    }
+
+
 def imu_to_dict(imu_msg: Imu):
     if not imu_msg: return None
     return {
@@ -2071,6 +2444,7 @@ async def get_camera_api():
             "capture_resolutions": [list(r) for r in CAPTURE_RESOLUTIONS],
             "stream_widths": STREAM_WIDTHS,
             "fps": CAMERA_FPS_CHOICES,
+            "stream_max_kbps": STREAM_MAX_KBPS_CHOICES,
             "sensor_modes": [{"value": v, "label": l} for v, l in CAMERA_SENSOR_MODES],
         },
     }
@@ -2094,6 +2468,8 @@ async def save_camera_api(data: dict):
         camera_settings = new_settings
 
     # 配信設定は ROSCameraTrack が毎フレーム参照するので即反映。撮影設定はカメラ再起動が必要
+    if old_settings["stream_max_kbps"] != new_settings["stream_max_kbps"]:
+        apply_stream_bitrate_cap(new_settings["stream_max_kbps"])
     capture_keys = ("capture_width", "capture_height", "capture_fps", "sensor_mode")
     capture_changed = any(old_settings[k] != new_settings[k] for k in capture_keys)
     node = globals().get("ros_node")
@@ -2102,6 +2478,28 @@ async def save_camera_api(data: dict):
         node.restart_camera_if_running()
         camera_restarted = True
     return {"status": "success", "settings": new_settings, "camera_restarted": camera_restarted}
+
+# --- API: センサー値のリアルタイム送信 ---
+@app.get("/api/telemetry")
+async def get_telemetry_api():
+    """センサー値の送信回数の設定と、実際の送信量"""
+    return {"settings": dict(telemetry_settings), "options": {"rate_hz": TELEMETRY_RATE_CHOICES},
+            "measured": dict(telemetry_stats)}
+
+@app.post("/api/telemetry")
+async def save_telemetry_api(data: dict):
+    """送信回数を検証・保存する。送信の処理が毎回参照するので即座に反映される"""
+    global telemetry_settings
+    try:
+        new_settings = validate_telemetry_settings(data)
+    except (ValueError, TypeError) as e:
+        return JSONResponse(content={"error": str(e)}, status_code=400)
+    conf = ConfigManager.load_config()
+    conf["telemetry"] = new_settings
+    if not ConfigManager.save_config(conf):
+        return JSONResponse(content={"error": "Failed to save config"}, status_code=500)
+    telemetry_settings = new_settings
+    return {"status": "success", "settings": new_settings}
 
 # --- API: Wi-Fi アクセスポイント設定 ---
 # Netplan の変更は root 権限が必要なため、root 所有のヘルパーを sudo 経由で呼ぶ
@@ -2570,11 +2968,26 @@ DASHBOARD_HTML = """
                     <select id="cam_stream_width"></select>
                     <label for="cam_stream_fps">FPS</label>
                     <select id="cam_stream_fps"></select>
+                    <label for="cam_stream_max_kbps">ビットレートの上限</label>
+                    <select id="cam_stream_max_kbps"></select>
                     <p class="hint">高さは撮影のアスペクト比に合わせて自動で決まります。配信は撮影の解像度・FPS以下に制限されます。即時反映されます。</p>
+                    <p class="hint">ビットレートの上限は、映像が回線を使いすぎないための安全策です。複数台を同じ回線で使うときは「上限 × 台数」が回線の上りの速さに収まるようにします。低すぎると、映像が粗くなります。新しい上限は、次に映像を接続したとき (Web UI の「映像を再接続」) から確実に反映されます。</p>
                 </div>
             </div>
             <button class="btn btn-move" onclick="saveCameraConfig()">カメラ設定を保存して反映</button>
             <p id="cam_message" class="hint"></p>
+        </div>
+
+        <!-- センサー値のリアルタイム送信 -->
+        <div class="card">
+            <h2 class="section-title">センサー値の送信</h2>
+            <label for="tel_rate">Web UI へ送る回数</label>
+            <select id="tel_rate"></select>
+            <p class="hint">Web UI に表示するセンサー値 (IMU・GPS・環境センサー・Wi-Fi など) を 1 秒に何回送るかを決めます。回数を減らすと通信量が減り、同じ回線で使えるロボットの台数が増えます。Web UI の表示の更新は遅くなります。細かい時間間隔の値が必要なときは、Web UI の「ログ記録」(1 秒に 10 回、ロボット内に保存) を使ってください。即時反映されます。</p>
+            <p class="hint">目安 (1 台あたり): 1 回 ≒ 5 kbps、5 回 ≒ 25 kbps、30 回 ≒ 150 kbps</p>
+            <p class="hint">実際の送信量: <strong id="tel_measured">—</strong></p>
+            <button class="btn btn-move" onclick="saveTelemetryConfig()">保存して反映</button>
+            <p id="tel_message" class="hint"></p>
         </div>
 
         <!-- ダッシュボードのパスワード -->
@@ -2865,12 +3278,14 @@ DASHBOARD_HTML = """
                 fill('cam_capture_fps', options.fps, f => f, f => `${f} fps`);
                 fill('cam_stream_width', options.stream_widths, w => w, w => `${w} px`);
                 fill('cam_stream_fps', options.fps, f => f, f => `${f} fps`);
+                fill('cam_stream_max_kbps', options.stream_max_kbps || [], k => k, k => k ? `${k} kbps` : '上限なし');
                 fill('cam_sensor_mode', options.sensor_modes, m => m.value, m => m.label);
 
                 document.getElementById('cam_capture_res').value = `${settings.capture_width}x${settings.capture_height}`;
                 document.getElementById('cam_capture_fps').value = settings.capture_fps;
                 document.getElementById('cam_stream_width').value = settings.stream_width;
                 document.getElementById('cam_stream_fps').value = settings.stream_fps;
+                document.getElementById('cam_stream_max_kbps').value = settings.stream_max_kbps;
                 document.getElementById('cam_sensor_mode').value = settings.sensor_mode || '';
                 updateCameraOptionStates();
             } catch(e) {
@@ -2895,6 +3310,35 @@ DASHBOARD_HTML = """
             limit('cam_stream_fps', captureFps);
         }
 
+        // --- センサー値の送信回数 ---
+        async function loadTelemetryConfig(fillOptions = true) {
+            try {
+                const res = await fetch('/api/telemetry');
+                const { settings, options, measured } = await res.json();
+                if (fillOptions) {
+                    document.getElementById('tel_rate').innerHTML = options.rate_hz
+                        .map(hz => `<option value="${hz}">1 秒に ${hz} 回</option>`).join('');
+                    document.getElementById('tel_rate').value = settings.rate_hz;
+                }
+                document.getElementById('tel_measured').innerText = measured.kbps == null
+                    ? '— (Web UI と接続すると表示されます)'
+                    : `${measured.kbps} kbps (1 秒に ${measured.rate_hz} 回、1 回あたり ${measured.bytes_per_msg} バイト)`;
+            } catch(e) {
+                document.getElementById('tel_message').innerText = "送信の設定の読み込みに失敗しました。";
+            }
+        }
+
+        async function saveTelemetryConfig() {
+            const msg = document.getElementById('tel_message');
+            const res = await fetch('/api/telemetry', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ rate_hz: Number(document.getElementById('tel_rate').value) })
+            });
+            const body = await res.json();
+            msg.innerText = res.ok ? "保存しました。実際の送信量は数秒後に更新されます。" : "保存に失敗しました: " + (body.error || res.status);
+        }
+
         async function saveCameraConfig() {
             const [w, h] = document.getElementById('cam_capture_res').value.split('x').map(Number);
             const data = {
@@ -2902,6 +3346,7 @@ DASHBOARD_HTML = """
                 capture_fps: Number(document.getElementById('cam_capture_fps').value),
                 stream_width: Number(document.getElementById('cam_stream_width').value),
                 stream_fps: Number(document.getElementById('cam_stream_fps').value),
+                stream_max_kbps: Number(document.getElementById('cam_stream_max_kbps').value),
                 sensor_mode: document.getElementById('cam_sensor_mode').value,
             };
             const msg = document.getElementById('cam_message');
@@ -3045,6 +3490,8 @@ DASHBOARD_HTML = """
         // 設定は最初の一回だけ読み込む（これで入力がリセットされなくなる）
         loadInitialConfig();
         loadCameraConfig();
+        loadTelemetryConfig();
+        setInterval(() => loadTelemetryConfig(false), 5000);  // 実際の送信量だけを更新
         loadWifi();
         loadUpdateStatus(false);  // 表示を速くするため最初はネットワークに問い合わせない
         loadAuthStatus();
@@ -3078,6 +3525,11 @@ class RobotWebsocketClient:
         self.webrtc_task = None
         self._webrtc_lock = asyncio.Lock()   # Offer を1つずつ処理する
         self._webrtc_offer_seq = 0           # 受け取った Offer の通し番号 (古い Offer を飛ばす判定に使う)
+        # 遅れて届いた移動指示の判定と、捨てた件数の通知
+        self._move_filter = MoveStalenessFilter()
+        self._stale_moves = 0
+        self._stale_max_delay = 0.0
+        self._stale_notice_at = 0.0
 
     def _stop_motors_on_disconnect(self):
         """
@@ -3104,6 +3556,29 @@ class RobotWebsocketClient:
                 continue
             await websocket.send(json.dumps(event))
 
+    def _accept_remote_move(self, command_data):
+        """
+        遅れて届いた移動指示を捨てる (通信の詰まりが解けた後に、溜まっていた古い指示で走り出さないように)。
+        停止指示 (左右とも 0) は遅れていても必ず実行する。送信時刻 t のない古い Web UI の指示はそのまま通す
+        """
+        if command_data.get("t") is None:
+            return True
+        fresh, delay = self._move_filter.check(command_data["t"], command_data.get("seq"), command_data.get("sid"))
+        if fresh or not (command_data.get("left") or command_data.get("right")):
+            return True
+        self._stale_moves += 1
+        if delay is not None:
+            self._stale_max_delay = max(self._stale_max_delay, delay)
+        now = time.monotonic()
+        if now - self._stale_notice_at >= 5.0:  # 操作中は指示が連続するので、通知は5秒に1回まで
+            self._stale_notice_at = now
+            worst = f" (最大 {self._stale_max_delay:.0f} ms 遅れ)" if self._stale_max_delay else ""
+            print(f"Dropped {self._stale_moves} stale move command(s){worst}")
+            emit_robot_event("robot_event", f"通信の遅れのため、古い操作指示を {self._stale_moves} 件実行しませんでした{worst}", level="warning")
+            self._stale_moves = 0
+            self._stale_max_delay = 0.0
+        return False
+
     async def send_ack(self, websocket, command_data, ok, message):
         """
         Web UI からの指示に対する結果を返す。request_id が付いた指示のみ (古い Web UI には送らない)
@@ -3124,6 +3599,7 @@ class RobotWebsocketClient:
                 async with websockets.connect(self.uri, ping_interval=5, ping_timeout=10) as websocket:
                     # 接続成功後の処理
                     print(f"Connected to server: {self.uri}")
+                    self._move_filter.reset()  # 経路が変わっている可能性があるので、遅延の基準を取り直す
                     # oledに接続成功を表示
                     update_oled(text_lines=["", "Connected!", "", ""], clear=True, start_x=5, start_y=5)
                     await asyncio.sleep(2) # 2秒表示してから通常のステータス表示に戻す
@@ -3143,50 +3619,45 @@ class RobotWebsocketClient:
                         task.cancel()
                     #await asyncio.gather(listen_task, send_task)
                 self._stop_motors_on_disconnect()
+                await self._close_webrtc_on_disconnect()
             except asyncio.CancelledError:
                 # プログラム自体の終了要求ならループを抜ける
                 break
 
             except Exception as e:
                 self._stop_motors_on_disconnect()
+                await self._close_webrtc_on_disconnect()
                 print(f"Connection failed: {e}. Retrying in 20 seconds...")
                 #oledに接続失敗を表示
                 update_oled(text_lines=["", "Connection Failed!", "Retrying...", ""], clear=True, start_x=5, start_y=5)
                 await asyncio.sleep(20) # 5秒待ってリトライ
             
             
-    async def handle_offer(self, websocket, offer_sdp):
-            """ブラウザからのOfferを受け取り、Answerを返す"""
+    async def _close_peer_connections(self):
+        """
+        映像の接続 (PeerConnection) をすべて閉じる。
+        close() しないと、一覧から外しても送信処理・エンコーダー・カメラ映像の取得が残り続ける (メモリリークの原因)
+        """
+        pcs = list(self.pcs)
+        self.pcs.clear()
+        for pc in pcs:
             try:
-                print("--- WebRTC: Creating PeerConnection ---")
-                self.pc = RTCPeerConnection()
-                
-                # ビデオトラックを追加
-                self.pc.addTrack(ROSCameraTrack(self.ros_node))
-                print("--- WebRTC: Added Video Track ---")
-
-                # オファーの設定
-                offer = RTCSessionDescription(sdp=offer_sdp, type="offer")
-                await self.pc.setRemoteDescription(offer)
-                print("--- WebRTC: Remote Description Set ---")
-
-                # アンサーの作成
-                answer = await self.pc.createAnswer()
-                await self.pc.setLocalDescription(answer)
-                print("--- WebRTC: Local Description Created ---")
-
-                # アンサーを送信（ここに送信ログを追加）
-                payload = {
-                    "type": "webrtc_answer",
-                    "sdp": self.pc.localDescription.sdp
-                }
-                await websocket.send(json.dumps(payload))
-                print("--- WebRTC: Answer Sent to Browser ---")
-
+                await pc.close()
+                print("Closed PeerConnection.")
             except Exception as e:
-                print(f"!!! WebRTC Error !!! : {e}")
-                import traceback
-                traceback.print_exc()
+                print(f"Error closing PeerConnection: {e}")
+
+    async def _close_webrtc_on_disconnect(self):
+        """
+        サーバーとの接続が切れたら映像の接続も閉じる。
+        再接続後は Web UI が新しい Offer を送り直すので、古い接続を残しておく必要はない
+        """
+        self._webrtc_offer_seq += 1  # 処理待ちの Offer は古いものとして飛ばす
+        task = self.webrtc_task
+        if task and not task.done():
+            task.cancel()  # 交渉中の接続も閉じる対象にする
+            await asyncio.gather(task, return_exceptions=True)
+        await self._close_peer_connections()
 
     async def listen_for_commands(self, websocket):
         """サーバーからのJSONコマンドを受信して処理"""
@@ -3239,7 +3710,19 @@ class RobotWebsocketClient:
                         "devices": devices
                     }
                     await websocket.send(json.dumps(response))
-                    print(f"Sent I2C device list: {devices}")    
+                    print(f"Sent I2C device list: {devices}")
+                elif command == "get_program_status":
+                    # プログラムを実行中かどうか (Web UI が接続直後に実行・停止ボタンの表示を合わせるために問い合わせる)
+                    await websocket.send(json.dumps({
+                        "type": "program_status",
+                        "running": bool(self.script_manager.is_running()),
+                    }))
+                elif command == "get_log_status":
+                    # ログ記録中かどうか (Web UI が接続直後にトグルの表示を合わせるために問い合わせる)
+                    await websocket.send(json.dumps({
+                        "type": "log_status",
+                        "logging": bool(getattr(self.ros_node, "is_logging", False)),
+                    }))
                 elif command == "save_code":
                     code = command_data.get("code")
                     if code:
@@ -3279,6 +3762,8 @@ class RobotWebsocketClient:
                     # その他のコマンドはROSノードのコマンドキューへ
                     if command == "move":
                         command_data["source"] = "remote"  # デッドマン監視の対象にする
+                        if not self._accept_remote_move(command_data):
+                            continue
                     self.ros_node.command_queue.put(command_data)
                     # 実際の処理結果は ROS スレッドから robot_event で通知される
                     await self.send_ack(websocket, command_data, True, "指示を受け付けました")
@@ -3306,14 +3791,8 @@ class RobotWebsocketClient:
 
     async def _negotiate_webrtc(self, websocket, sdp, session_id):
         print("Received WebRTC Offer. Establishing Peer Connection...")
-        for old_pc in list(self.pcs):
-            try:
-                await old_pc.close()
-                print("Closed previous PeerConnection.")
-            except Exception as e:
-                print(f"Error closing old PeerConnection: {e}")
-        self.pcs.clear()
-        
+        await self._close_peer_connections()
+
         ice_servers = [
             RTCIceServer(
                 urls=["stun:219.94.244.174:3478"]
@@ -3340,8 +3819,11 @@ class RobotWebsocketClient:
         async def on_connectionstatechange():
             print(f"WebRTC Connection State is {pc.connectionState}")
             #print(pc.localDescription.sdp)
-            if pc.connectionState in["failed", "closed"]:
+            if pc.connectionState in ["failed", "closed"]:
                 self.pcs.discard(pc)
+                if pc.connectionState == "failed":
+                    # 一覧から外すだけでは送信処理やエンコーダーが残り続けるので、必ず閉じる
+                    await pc.close()
         @pc.on("icecandidate")
         def on_icecandidate(candidate):
             print("New ICE candidate gathered:")
@@ -3400,14 +3882,21 @@ class RobotWebsocketClient:
             emit_robot_event("robot_event", f"映像の接続に失敗しました: {e}", level="error")
             
     async def send_sensor_data(self, websocket):
-        """定期的にセンサー情報と画像をサーバーへ送信"""
+        """
+        センサー値を定期的にサーバーへ送る (Web UI の表示用)。
+        送信回数はローカルダッシュボードの設定 (telemetry_settings) を毎回参照するので、変更は即座に反映される。
+        通信量を減らすため、小数は表示に十分な桁数に丸める
+        """
+        sent_bytes = 0
+        sent_count = 0
+        last_lidar_sent = 0.0
+        window_start = time.monotonic()
         while True:
+            loop_start = time.monotonic()
             # データのスナップショット取得
             with imu_lock:
                 imu_msg = latest_imu_msg
                 mag_msg = latest_mag_msg
-            with image_lock:
-                image_msg = latest_image_msg
             with gps_lock:
                 gps_msg = latest_gps_msg
             bme_read = None
@@ -3436,7 +3925,7 @@ class RobotWebsocketClient:
             if bme_read: payload["data"]["bme280"] = bme280_to_dict(bme_read)
             else: payload["data"]["bme280"] = None
                 
-            ssid, strength = get_cached_wifi_info()  # 30Hzループなのでキャッシュを参照
+            ssid, strength = get_cached_wifi_info()  # 送信のたびに調べると重いのでキャッシュを参照
             cpu_temp = get_cpu_temperature() 
             with system_info_lock:
                 if ssid and strength:
@@ -3447,10 +3936,56 @@ class RobotWebsocketClient:
             payload["data"]["wifi"] = {"ssid": ssid, "signal_strength": strength}
             payload["data"]["cpu_temperature"] = cpu_temp
 
-            if payload["data"]:
-                await websocket.send(json.dumps(payload))
+            # Web UI が使わない項目は送らない (ログ記録は ROS のメッセージから直接書くので影響しない)
+            data = payload["data"]
+            for key in ("imu", "mag", "gps"):
+                if isinstance(data.get(key), dict):
+                    data[key].pop("header", None)
+            # IMU の orientation (姿勢のクォータニオン) は Web UI のセンサーモニターの姿勢表示に使うので送る (約 60 バイト)
+            if isinstance(data.get("gps"), dict):
+                g = data["gps"]
+                data["gps"] = {k: g.get(k) for k in ("latitude", "longitude", "altitude", "position_covariance")}
+                data["gps"]["status"] = {"status": (g.get("status") or {}).get("status")}
+            # 小数の桁数: 緯度・経度は 7 桁 (約 1 cm)、地磁気 (テスラ単位で小さい) は 9 桁、それ以外は 4 桁
+            gps = data.get("gps")
+            mag = data.pop("mag", None)
+            data = round_floats(data, 4)
+            if gps:
+                data["gps"] = round_floats(gps, 7)
+            if mag:
+                data["mag"] = round_floats(mag, 9)
+            # LiDAR: 動いているときだけ、1 秒に 2.5 回まで送る。360 点の距離は cm の整数にして約 1.5 KB に抑える
+            with scan_lock:
+                scan_msg, scan_age = latest_scan_msg, time.monotonic() - latest_scan_time
+            if (scan_msg is not None and scan_age < LIDAR_SCAN_STALE_SEC
+                    and time.monotonic() - last_lidar_sent >= LIDAR_SEND_INTERVAL_SEC):
+                last_lidar_sent = time.monotonic()
+                s = scan_to_dict(scan_msg)
+                cm = lambda v: None if v is None else int(round(v * 100))
+                data["lidar"] = {
+                    "front": cm(s["front"]), "left": cm(s["left"]), "back": cm(s["back"]), "right": cm(s["right"]),
+                    "angle_start": s["angle_start"], "bin_deg": s["bin_deg"], "unit": "cm",
+                    "ranges": [cm(v) for v in s["ranges"]],
+                }
+            payload["data"] = data
 
-            await asyncio.sleep(0.033)  # 約30fps
+            message = json.dumps(payload, separators=(",", ":"))
+            await websocket.send(message)
+
+            # 実際の送信量を数秒ごとに集計する (ダッシュボードに表示)
+            sent_bytes += len(message.encode("utf-8")) + WS_OVERHEAD_BYTES
+            sent_count += 1
+            elapsed = time.monotonic() - window_start
+            if elapsed >= 5.0:
+                telemetry_stats.update({
+                    "kbps": round(sent_bytes * 8 / elapsed / 1000, 1),
+                    "bytes_per_msg": round(sent_bytes / sent_count),
+                    "rate_hz": round(sent_count / elapsed, 1),
+                })
+                sent_bytes, sent_count, window_start = 0, 0, time.monotonic()
+
+            interval = 1.0 / telemetry_settings["rate_hz"]
+            await asyncio.sleep(max(0.0, interval - (time.monotonic() - loop_start)))
 
     def _encode_snapshot(self):
         """
@@ -3462,7 +3997,7 @@ class RobotWebsocketClient:
             age = time.monotonic() - latest_image_time
         if msg is None or age > SNAPSHOT_MAX_IMAGE_AGE_SEC:
             raise ValueError("カメラ画像がありません。カメラをONにしてください。")
-        cv_img = cv2.flip(self.ros_node.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8'), -1)
+        cv_img = to_upright(self.ros_node.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8'))
         ok, buf = cv2.imencode('.jpg', cv_img, [cv2.IMWRITE_JPEG_QUALITY, SNAPSHOT_JPEG_QUALITY])
         if not ok:
             raise ValueError("JPEGへの変換に失敗しました。")
@@ -3567,7 +4102,14 @@ if __name__ == "__main__":
         server = uvicorn.Server(config_uvicorn)
         web_task = asyncio.create_task(server.serve())
         
-        await asyncio.gather(ws_task, web_task)
+        # uvicorn は SIGINT/SIGTERM を自分で受け取って Web サーバーだけを止める (KeyboardInterrupt にならない)。
+        # gather のままだと WebSocket タスクが動き続けてプロセスが終了しないので、どちらかが終わったら残りを止める
+        done, pending = await asyncio.wait({ws_task, web_task}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            task.result()  # 例外で終わったタスクがあれば、ここで送出してログに残す
         
         
     try:

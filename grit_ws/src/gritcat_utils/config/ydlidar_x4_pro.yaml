@@ -1,0 +1,41 @@
+# GritCat 用 YDLIDAR X4 Pro パラメータ (ydlidar_ros2_driver 用)
+# 元: https://github.com/YDLIDAR/ydlidar_ros2_driver の humble ブランチ params/X4-Pro.yaml
+# 変更点 (それ以外は元のまま):
+#   - キーを /** にした (ロボットIDの namespace を付けて起動しても読み込まれるように)
+#   - frequency 10 → 6 Hz。X4 Pro は回転数を指定できない機種 (isSingleChannel) なので、実際の回転数は変わらない。
+#     ただしドライバはこの値から 1 周に入れる点の数 (fixed_resolution) を決めるので、小さめにしておく
+#     (10 にすると 1 周の点の枠が実際に測る点より少なくなり "Real points > fixed points" が出て点が欠ける)。
+#     2026-11-28 に robot01 で実測: 回転数 約 11.6 Hz、実際に測る点 約 430 点/周 (約 0.84°)、
+#     送られてくる並びは 490 個 (約 0.74° おき、測れなかった所は 0.0)。本体のサンプル数は 4k/秒
+#   - range_max 12 → 10 m (X4 Pro の仕様の測定距離)、range_min 0.1 → 0.12 m
+#   - port /dev/ttyUSB0 → /dev/ydlidar: udev ルール (grit_ws/udev/99-gritcat-serial.rules) が LiDAR の
+#     USB 変換チップ (CP2102, 10c4:ea60) に付ける固定の名前。GPS (GU-502MGG-USB, Prolific 067b) は /dev/gps になるので、
+#     両方つないで ttyUSB0/ttyUSB1 の番号が入れ替わっても取り違えない
+#   - inverted false → true: X4 Pro は時計回りの角度で測るので、ROS の決まり (左回りが正) に直す。
+#     false のままだと左右が反転する (2026-11-28 に robot01 で確認。モーター側が前 = 0°)
+# シミュレータ (sim/worlds/gritcat_sim.sdf の LiDAR) は実測値 (490 個・約 11.6 Hz) にそろえている。
+/**:
+  ros__parameters:
+    port: /dev/ydlidar
+    frame_id: laser_frame
+    ignore_array: ""
+    baudrate: 128000
+    lidar_type: 1
+    device_type: 0
+    isSingleChannel: true
+    intensity: false
+    intensity_bit: 0
+    sample_rate: 5
+    abnormal_check_count: 4
+    fixed_resolution: true
+    reversion: false
+    inverted: true
+    auto_reconnect: true
+    support_motor_dtr: false
+    angle_max: 180.0
+    angle_min: -180.0
+    range_max: 10.0
+    range_min: 0.12
+    frequency: 6.0
+    invalid_range_is_inf: false
+    debug: false

@@ -1,0 +1,9 @@
+# GritCat: USB シリアル機器に固定の名前を付ける udev ルール
+# /etc/udev/rules.d/99-gritcat-serial.rules にコピーして使う (setup_ros_packages.sh --with-lidar が自動で入れる)。
+# USB 変換チップの種類で見分けるので、挿す順番で ttyUSB0 / ttyUSB1 が入れ替わっても取り違えない。
+#
+# 2D LiDAR (YDLIDAR X4 Pro): Silicon Labs CP2102 → /dev/ydlidar
+KERNEL=="ttyUSB*", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", MODE="0666", GROUP="dialout", SYMLINK+="ydlidar"
+# GPS (秋月 GU-502MGG-USB): Prolific PL23xx → /dev/gps
+#   gpsd は /etc/default/gpsd で DEVICES="/dev/gps"、USBAUTO="false" にする (LiDAR を GPS と間違えて開かないように)
+KERNEL=="ttyUSB*", ATTRS{idVendor}=="067b", MODE="0666", GROUP="dialout", SYMLINK+="gps"
