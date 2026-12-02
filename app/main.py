@@ -1814,13 +1814,16 @@ class RosSubscriberNode(Node):
         elif sensor_type == "cam":
             proc_attr = "proc_cam"
             cam = get_camera_settings()  # 撮影解像度/FPSはローカルダッシュボードで設定
+            # camera_ros には FPS の設定項目が無い (frame_rate を渡しても無視される)。
+            # libcamera の制御値 FrameDurationLimits (1 コマの時間 [最短, 最長]、単位マイクロ秒) を同じ値にして FPS を固定する
+            frame_us = int(round(1_000_000 / float(cam['capture_fps'])))
             command = [
                 "ros2", "run", "camera_ros", "camera_node",
                 "--ros-args",
                 "-p", "format:=YUYV",
                 "-p", f"width:={cam['capture_width']}",
                 "-p", f"height:={cam['capture_height']}",
-                "-p", f"frame_rate:={float(cam['capture_fps'])}",
+                "-p", f"FrameDurationLimits:=[{frame_us},{frame_us}]",
                 "-r", f"__ns:=/{CURRENT_ROBOT_ID}"
             ]
             if cam["sensor_mode"]:

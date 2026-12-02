@@ -6,11 +6,16 @@
 #   動作確認済みのバージョンに固定し、リポジトリ側のファイルは一切書き換えない。
 #   GritCat 用の起動ファイル・パラメータは gritcat_utils パッケージにある:
 #     ros2 launch gritcat_utils bno055.launch.py namespace:=<ロボットID>
-# - その後 GritCat のパッケージ (bno055, gritcat_utils, gpsd_driver) をビルドする。
+# - Jazzy の機体 (GRITCAT_ROS_DISTRO=jazzy) だけ、camera_ros (https://github.com/christianrauch/camera_ros) も
+#   ここでクローンし、修正 (patches/camera_ros_ipa_isolation.patch) を当ててビルドする。
+#   apt の ros-jazzy-camera-ros は Raspberry Pi のカメラモジュールで撮影開始直後に落ち、画像が出ないため
+#   (理由は修正ファイルの先頭に記載)。grit_ws/install が /opt/ros/jazzy より優先されるので main.py の変更は不要
+# - その後 GritCat のパッケージ (bno055, gritcat_utils, gpsd_driver, Jazzy なら camera_ros) をビルドする。
 #
 # オプション:
 #   --reset-bno055   bno055 に手作業の変更があれば破棄して元に戻す
 #                    (以前は bno055 の launch/params を直接書き換えていた。今は使わないので戻してよい)
+#   --reset-camera-ros  (Jazzy のみ) camera_ros に修正以外の手作業の変更があれば破棄して、修正を当て直す
 #   --with-lidar     2D LiDAR (YDLIDAR X4 Pro) を付けたロボット用。YDLidar-SDK をビルドして /usr/local に入れ、
 #                    公式ドライバ ydlidar_ros2_driver (humble ブランチ) を grit_ws/src にクローンしてビルドする。
 #                    GritCat 用の起動ファイル: ros2 launch gritcat_utils ydlidar.launch.py namespace:=<ロボットID>
@@ -28,11 +33,18 @@ YDSDK_REPO="https://github.com/YDLIDAR/YDLidar-SDK.git"
 YDSDK_COMMIT="e008f32ed7477c6351b49e2215f8fc5a797b8959"     # master 2026-10-26
 YDDRV_REPO="https://github.com/YDLIDAR/ydlidar_ros2_driver.git"
 YDDRV_COMMIT="4ef70d3f32a85704ade0be54b214f3763b1ab3e8"     # humble 2025-06-20
+# camera_ros (Jazzy のみ): apt の ros-jazzy-camera-ros と同じ版に固定して修正を当てる
+CAMERA_ROS_REPO="https://github.com/christianrauch/camera_ros.git"
+CAMERA_ROS_COMMIT="9e94b5b6d6cacbe77dc893d54735f06b4a2fd16f"   # 0.8.1
+CAMERA_ROS_PATCH="$WS/patches/camera_ros_ipa_isolation.patch"
+ROS_DISTRO_NAME="${GRITCAT_ROS_DISTRO:-humble}"
 RESET_BNO055=0
+RESET_CAMERA_ROS=0
 WITH_LIDAR=0
 for arg in "$@"; do
     case "$arg" in
         --reset-bno055) RESET_BNO055=1 ;;
+        --reset-camera-ros) RESET_CAMERA_ROS=1 ;;
         --with-lidar) WITH_LIDAR=1 ;;
         *) echo "不明なオプション: $arg" >&2; exit 1 ;;
     esac
@@ -54,7 +66,7 @@ fi
 
 # ROS 2 の環境 (colcon/ros2 コマンド)。Jazzy の機体は setup_ros_packages_jazzy.sh が GRITCAT_ROS_DISTRO=jazzy を渡す
 set +u
-source "/opt/ros/${GRITCAT_ROS_DISTRO:-humble}/setup.bash"
+source "/opt/ros/${ROS_DISTRO_NAME}/setup.bash"
 set -u
 
 # bno055 が使う Python ライブラリ (package.xml の依存)
@@ -90,6 +102,56 @@ git -C bno055 checkout --quiet "$BNO055_COMMIT"
 echo "bno055: $(git -C bno055 describe --tags --always)"
 
 PACKAGES="bno055 gritcat_utils gpsd_driver"
+COLCON_EXTRA_ARGS=()
+if [ "$ROS_DISTRO_NAME" = "jazzy" ]; then
+    echo "=== camera_ros (Jazzy 用の修正版) の準備 ==="
+    if [ ! -f "$CAMERA_ROS_PATCH" ]; then
+        echo "camera_ros の修正ファイルがありません: $CAMERA_ROS_PATCH" >&2
+        echo "grit_ws/patches フォルダごと、リポジトリの最新の内容をロボットに入れてから再実行してください" >&2
+        exit 1
+    fi
+    # ビルドに使うヘッダ類は apt の ros-jazzy-camera-ros の依存で入る。pkg-config は libcamera を探すのに使う
+    for pkg in pkg-config ros-jazzy-camera-ros; do
+        if ! dpkg -s "$pkg" >/dev/null 2>&1; then
+            echo "必要なパッケージ $pkg がありません。インストールします (sudo パスワードを求められることがあります)"
+            sudo apt-get install -y "$pkg"
+        fi
+    done
+    cd "$WS/src"
+    if [ ! -d camera_ros/.git ]; then
+        echo "=== camera_ros をクローンします ==="
+        git clone "$CAMERA_ROS_REPO" camera_ros
+    fi
+    if [ "$(git -C camera_ros rev-parse HEAD)" = "$CAMERA_ROS_COMMIT" ] \
+            && git -C camera_ros apply --reverse --check "$CAMERA_ROS_PATCH" 2>/dev/null; then
+        echo "camera_ros: 修正済み"
+    else
+        if ! git -C camera_ros diff --quiet; then
+            if [ "$RESET_CAMERA_ROS" = "1" ]; then
+                echo "=== camera_ros の手作業の変更を破棄します ==="
+                git -C camera_ros diff --stat
+                git -C camera_ros checkout -- .
+            else
+                echo "camera_ros に修正以外の手作業の変更があるため、修正を当てられません:" >&2
+                git -C camera_ros diff --stat >&2
+                echo "変更を破棄してよければ --reset-camera-ros を付けて再実行してください" >&2
+                exit 1
+            fi
+        fi
+        # 固定したバージョンにそろえてから修正を当てる (未取得なら取得)
+        if ! git -C camera_ros cat-file -e "${CAMERA_ROS_COMMIT}^{commit}" 2>/dev/null; then
+            git -C camera_ros fetch origin
+        fi
+        git -C camera_ros checkout --quiet "$CAMERA_ROS_COMMIT"
+        git -C camera_ros apply "$CAMERA_ROS_PATCH"
+        echo "camera_ros: 修正を当てました"
+    fi
+    echo "camera_ros: $(git -C camera_ros describe --tags --always)"
+    PACKAGES="$PACKAGES camera_ros"
+    # camera_ros のテスト (lint) 用パッケージは入れていないので、テストはビルドしない
+    COLCON_EXTRA_ARGS=(--cmake-args -DBUILD_TESTING=OFF)
+fi
+
 if [ "$WITH_LIDAR" = "1" ]; then
     echo "=== YDLIDAR (2D LiDAR) の準備 ==="
     for pkg in cmake g++ git; do
@@ -144,9 +206,9 @@ if [ -f /etc/default/gpsd ] && grep -q '^USBAUTO="true"' /etc/default/gpsd; then
     echo
 fi
 
-echo "=== ビルドします ==="
+echo "=== ビルドします (Jazzy の camera_ros は初回数分かかります) ==="
 cd "$WS"
-colcon build --packages-select $PACKAGES
+colcon build --packages-select $PACKAGES "${COLCON_EXTRA_ARGS[@]}"
 
 echo
 echo "完了しました。ロボットのプログラムを再起動してください: sudo systemctl restart gritcat-system"

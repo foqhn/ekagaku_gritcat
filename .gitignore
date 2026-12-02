@@ -215,6 +215,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 grit_ws/src/bno055/
+grit_ws/src/ydlidar_ros2_driver/
 .install/
 
 #ros
@@ -224,3 +225,7 @@ log/
 grit_ws/install/
 .config.json
 config.json
+# GritCat simulator (local settings and Python venv)
+sim/config.sim.json
+sim/.venv/
+grit_ws/src/camera_ros/

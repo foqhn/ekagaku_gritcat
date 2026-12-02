@@ -1,0 +1,50 @@
+camera_ros (0.8.1) を ROS 2 Jazzy の libcamera (ros-jazzy-libcamera 0.8.0) で使うための修正。
+setup_ros_packages.sh が Jazzy の機体でだけ当てる。
+
+原因: ros-jazzy-libcamera の IPA モジュール (ipa_rpi_vc4.so) は署名が無効 ("signature is not valid") のため、
+  libcamera は IPA を別プロセス (raspberrypi_ipa_proxy) で動かす。camera_ros が渡す制御値のリストには
+  ID 表が無いので、別プロセスへ送るための変換で
+  "FATAL Serializer control_serializer.cpp:626 A list of V4L2 controls requires a ControlInfoMap"
+  となり、撮影開始 (Camera::start) で IPA が落ちて画像が 1 枚も出ない (Raspberry Pi 4 + IMX219 で確認)。
+  USB カメラ (UVC) は IPA を使わないので影響しない。
+修正:
+  1. ParameterHandler.hpp: 制御値のリストを ID 表 (libcamera::controls::controls) 付きで作る
+  2. CameraNode.cpp: process() の move_control_values() を止める (1 だけでは撮影開始の約 0.2 秒後にまだ落ちた)。
+     影響: ノードの実行中に制御値 (露出など) を変えても反映されない。起動時に渡す値は 1 により効く
+出典: ブランチ jazzy_support_mineta の grit_ws/patches/camera_ros_libcamera_0.7.2.patch (camera_ros 0.7.0 用) と同じ内容。
+  0.8.1 にもそのまま当たる。
+
+diff --git a/src/CameraNode.cpp b/src/CameraNode.cpp
+index 793eb7b..0ab9e19 100644
+--- a/src/CameraNode.cpp
++++ b/src/CameraNode.cpp
+@@ -1057,7 +1057,7 @@ CameraNode::process(libcamera::Request *const request)
+ 
+     // queue the request again for the next frame and update controls
+     request->reuse(libcamera::Request::ReuseBuffers);
+-    parameter_handler.move_control_values(request->controls());
++    // parameter_handler.move_control_values(request->controls());
+ 
+     for (const auto &[id, value] : request->controls()) {
+       const std::string &name = libcamera::controls::controls.at(id)->name();
+diff --git a/src/ParameterHandler.hpp b/src/ParameterHandler.hpp
+index 7a03b53..27eade8 100644
+--- a/src/ParameterHandler.hpp
++++ b/src/ParameterHandler.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ #include "ParameterConflictHandler.hpp"
+ #include <functional>
++#include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
+ #include <mutex>
+ #include <rclcpp/node_interfaces/node_parameters_interface.hpp>
+@@ -54,7 +55,7 @@ private:
+ 
+   std::unordered_map<std::string, const control_info_t> camera_controls;
+ 
+-  libcamera::ControlList control_values;
++  libcamera::ControlList control_values {libcamera::controls::controls};
+   std::mutex control_values_lock;
+ 
+   std::unordered_map<std::string, rcl_interfaces::msg::ParameterDescriptor> parameter_descriptors;
