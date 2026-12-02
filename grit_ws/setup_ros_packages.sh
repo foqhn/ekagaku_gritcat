@@ -14,9 +14,10 @@
 #   --with-lidar     2D LiDAR (YDLIDAR X4 Pro) を付けたロボット用。YDLidar-SDK をビルドして /usr/local に入れ、
 #                    公式ドライバ ydlidar_ros2_driver (humble ブランチ) を grit_ws/src にクローンしてビルドする。
 #                    GritCat 用の起動ファイル: ros2 launch gritcat_utils ydlidar.launch.py namespace:=<ロボットID>
-#                    USB シリアル機器に固定の名前を付ける udev ルール (grit_ws/udev/99-gritcat-serial.rules) も入れる:
-#                      LiDAR (CP2102) → /dev/ydlidar、GPS (GU-502MGG-USB, Prolific) → /dev/gps
-#                    gpsd が LiDAR を GPS と間違えて開く設定 (USBAUTO="true") なら、直し方を表示する (自動では変えない)
+#
+# どの機体でも、USB シリアル機器に固定の名前を付ける udev ルール (grit_ws/udev/99-gritcat-serial.rules) を入れる:
+#   LiDAR (CP2102) → /dev/ydlidar、GPS (GU-502MGG-USB, Prolific) → /dev/gps
+# gpsd が USB シリアル機器を自動で開く設定 (USBAUTO="true") なら、直し方を表示する (自動では変えない)
 set -euo pipefail
 
 WS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,9 +52,9 @@ if [ -n "$ROOT_OWNED" ]; then
     exit 1
 fi
 
-# ROS 2 の環境 (colcon/ros2 コマンド)
+# ROS 2 の環境 (colcon/ros2 コマンド)。Jazzy の機体は setup_ros_packages_jazzy.sh が GRITCAT_ROS_DISTRO=jazzy を渡す
 set +u
-source /opt/ros/humble/setup.bash
+source "/opt/ros/${GRITCAT_ROS_DISTRO:-humble}/setup.bash"
 set -u
 
 # bno055 が使う Python ライブラリ (package.xml の依存)
@@ -119,28 +120,28 @@ if [ "$WITH_LIDAR" = "1" ]; then
         echo "LiDAR のシリアルポートを使うため、$(id -un) を dialout グループに追加します"
         sudo usermod -aG dialout "$(id -un)"
     fi
+fi
 
-    # USB シリアル機器に固定の名前を付ける (LiDAR → /dev/ydlidar、GPS → /dev/gps)。
-    # ドライバ付属の startup/initenv.sh は Prolific (GPS と同じチップ) にも /dev/ydlidar を付けるので使わない
-    RULES_SRC="$WS/udev/99-gritcat-serial.rules"
-    RULES_DST="/etc/udev/rules.d/99-gritcat-serial.rules"
-    if ! cmp -s "$RULES_SRC" "$RULES_DST" 2>/dev/null; then
-        echo "udev ルールを入れます: $RULES_DST"
-        sudo install -m 0644 "$RULES_SRC" "$RULES_DST"
-        sudo udevadm control --reload
-        sudo udevadm trigger --subsystem-match=tty
-    fi
+# USB シリアル機器に固定の名前を付ける (LiDAR → /dev/ydlidar、GPS → /dev/gps)。
+# ドライバ付属の startup/initenv.sh は Prolific (GPS と同じチップ) にも /dev/ydlidar を付けるので使わない
+RULES_SRC="$WS/udev/99-gritcat-serial.rules"
+RULES_DST="/etc/udev/rules.d/99-gritcat-serial.rules"
+if ! cmp -s "$RULES_SRC" "$RULES_DST" 2>/dev/null; then
+    echo "udev ルールを入れます: $RULES_DST"
+    sudo install -m 0644 "$RULES_SRC" "$RULES_DST"
+    sudo udevadm control --reload
+    sudo udevadm trigger --subsystem-match=tty
+fi
 
-    # gpsd が USB シリアル機器を自動で開く設定だと、LiDAR を GPS と間違えて開き、LiDAR が使えなくなる
-    if [ -f /etc/default/gpsd ] && grep -q '^USBAUTO="true"' /etc/default/gpsd; then
-        echo
-        echo "注意: gpsd が USB シリアル機器を自動で開く設定 (USBAUTO=\"true\") です。LiDAR を GPS と間違えて開くことがあります。"
-        echo "  /etc/default/gpsd を次のようにしてから gpsd を再起動してください:"
-        echo '    DEVICES="/dev/gps"'
-        echo '    USBAUTO="false"'
-        echo "  sudo systemctl restart gpsd.socket gpsd"
-        echo
-    fi
+# gpsd が USB シリアル機器を自動で開く設定だと、LiDAR を GPS と間違えて開き、LiDAR が使えなくなる
+if [ -f /etc/default/gpsd ] && grep -q '^USBAUTO="true"' /etc/default/gpsd; then
+    echo
+    echo "注意: gpsd が USB シリアル機器を自動で開く設定 (USBAUTO=\"true\") です。LiDAR を GPS と間違えて開くことがあります。"
+    echo "  /etc/default/gpsd を次のようにしてから gpsd を再起動してください:"
+    echo '    DEVICES="/dev/gps"'
+    echo '    USBAUTO="false"'
+    echo "  sudo systemctl restart gpsd.socket gpsd"
+    echo
 fi
 
 echo "=== ビルドします ==="
