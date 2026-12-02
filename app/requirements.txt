@@ -11,3 +11,7 @@ uvicorn
 fastapi
 git+https://github.com/pimoroni/VL53L0X-python.git
 aiortc
+# cryptography 51 (OpenSSL 4.1) では aiortc の DTLS ハンドシェイクが失敗し、WebRTC の映像が届かない (2026-12 確認)。
+# 動作を確認した版に固定する (pyOpenSSL 26.4.0 は cryptography <51 が必要)
+cryptography==50.0.2
+pyOpenSSL==26.4.0
